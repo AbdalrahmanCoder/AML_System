@@ -1,7 +1,17 @@
 """
-Core Banking Service with Automated Real-Time AML Risk Interception.
-Manages account balances, interbank ledger transfers, real-time ML inference across
-XGBoost, GraphSAGE, and the Combined Ensemble, and factual forensic block reason generation.
+Core Banking Service with Automated Real-Time AML Risk Interception & Phase 9 Dual-Audience Alerts.
+
+What this service does (and WHY):
+  - Screens every live outgoing transfer across our 4 final AML models:
+      1. XGBoost           (standalone tabular account behavior rules)
+      2. GraphSAGE         (standalone baseline directed 2-hop GNN)
+      3. GATv2             (standalone attention-weighted directed 2-hop GNN)
+      4. GATv2 -> XGBoost  (flagship winning Graph-to-Table hybrid — #1 on PR-AUC, ROC-AUC & F1)
+  - If risk < 50%  -> Transfer settles immediately and updates balances in SQLite.
+  - If risk >= 50% -> Transfer is intercepted, sender account is automatically frozen (`is_blocked = 1`),
+                      TreeSHAP + forensic reasons are generated instantly, and TWO alerts are issued:
+                        * Bank / Compliance Officer Alert (detailed ML + TreeSHAP breakdown)
+                        * Account Holder Verification Notice (polite, non-accusatory hold notice)
 """
 import uuid
 from datetime import datetime
@@ -15,6 +25,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from config import FEATURE_COLUMNS
 from src.database.db_manager import AMLDatabase
+from src.models.graph_utils import extract_local_ego_subgraph
+from src.models.explainer import explain_account_shap
+
+GAT_TO_XGB_KEY = "GATv2 -> XGBoost"
 
 
 class BankingService:
@@ -31,7 +45,7 @@ class BankingService:
         self.models = models or {}
 
     def set_models(self, models: Dict[str, Any]):
-        """Inject or update loaded ML models (XGBoost, GraphSAGE, Combined Ensemble)."""
+        """Inject or update loaded ML models (XGBoost, GraphSAGE, GATv2, GATv2 -> XGBoost)."""
         self.models = models
 
     def get_account(self, account_id: str) -> Optional[Dict[str, Any]]:
@@ -205,30 +219,57 @@ class BankingService:
         payment_format: str
     ) -> Dict[str, Any]:
         """
-        Evaluate the sender account across XGBoost, GraphSAGE, and the Combined Ensemble.
-        Takes the maximum of baseline account risk and post-transfer simulated risk so a small
-        outgoing transfer never artificially masks an existing laundering ring member.
+        Evaluate the sender account across our 4 final models:
+        XGBoost, GraphSAGE, GATv2, and Flagship Hybrid GATv2 -> XGBoost.
+
+        Why we score BOTH baseline account features and post-transfer simulated features
+        and take the maximum:
+          - If a confirmed laundering hub tries to sneak a tiny $10 transfer, baseline risk catches it.
+          - If a clean account suddenly sends a structured $9,500 smurfing transfer, simulated risk catches it.
+        Why we extract a 2-hop local ego-subgraph:
+          - Gives GraphSAGE, GATv2, and GATv2 -> XGBoost real connected neighbor context at inference time.
         """
-        base_df = pd.DataFrame([{col: account.get(col, 0.0) for col in FEATURE_COLUMNS}])
+        account_id = str(account.get("account_id", "")).strip()
+        base_df = pd.DataFrame([{col: float(account.get(col, 0.0) or 0.0) for col in FEATURE_COLUMNS}])
         sim_feat = self.simulate_sender_features(account, amount, payment_format)
-        sim_df = pd.DataFrame([{col: sim_feat.get(col, 0.0) for col in FEATURE_COLUMNS}])
+        sim_df = pd.DataFrame([{col: float(sim_feat.get(col, 0.0) or 0.0) for col in FEATURE_COLUMNS}])
+
+        # Build local 2-hop ego-subgraph once for GraphSAGE, GATv2, and GATv2 -> XGBoost
+        sub_base = None
+        sub_sim = None
+        if account_id and any(k in self.models for k in ("GraphSAGE", "GATv2", GAT_TO_XGB_KEY)):
+            try:
+                sub_base = extract_local_ego_subgraph(
+                    self.db, account_id, FEATURE_COLUMNS, num_hops=2, max_nodes=45
+                )
+                sub_sim = extract_local_ego_subgraph(
+                    self.db, account_id, FEATURE_COLUMNS, num_hops=2, max_nodes=45,
+                    target_override_features=sim_feat,
+                )
+            except Exception:
+                sub_base = None
+                sub_sim = None
 
         results = {
-            "rf_prob": 0.0,
             "xgb_prob": 0.0,
             "sage_prob": 0.0,
-            "combined_prob": 0.0,
+            "gat_prob": 0.0,
+            "gat_to_xgb_prob": 0.0,
             "highest_prob": 0.0,
             "ensemble_prob": 0.0,
-            "models_evaluated": []
+            "models_evaluated": [],
+            "shap_explanation": None,
+            "shap_model_name": GAT_TO_XGB_KEY,
         }
 
         probs = []
         # 1. XGBoost Tabular Risk
+        xgb_base = xgb_sim = 0.0
         if "XGBoost" in self.models:
             try:
-                xgb_base = float(self.models["XGBoost"].predict_proba(base_df)[0])
-                xgb_sim = float(self.models["XGBoost"].predict_proba(sim_df)[0])
+                xgb_model = self.models["XGBoost"]
+                xgb_base = float(xgb_model.predict_proba(base_df)[0])
+                xgb_sim = float(xgb_model.predict_proba(sim_df)[0])
                 xgb_p = max(xgb_base, xgb_sim)
                 results["xgb_prob"] = xgb_p
                 probs.append(xgb_p)
@@ -236,11 +277,16 @@ class BankingService:
             except Exception as e:
                 print(f"Error predicting with XGBoost: {e}")
 
-        # 2. GraphSAGE Graph Risk
+        # 2. GraphSAGE Baseline Directed GNN Risk
         if "GraphSAGE" in self.models:
             try:
-                sage_base = float(self.models["GraphSAGE"].predict_proba(base_df)[0])
-                sage_sim = float(self.models["GraphSAGE"].predict_proba(sim_df)[0])
+                sage_model = self.models["GraphSAGE"]
+                if sub_base is not None and sub_sim is not None:
+                    sage_base = float(sage_model.predict_proba(sub_base["X_sub"], sub_base["edge_index"])[sub_base["target_idx"]])
+                    sage_sim = float(sage_model.predict_proba(sub_sim["X_sub"], sub_sim["edge_index"])[sub_sim["target_idx"]])
+                else:
+                    sage_base = float(sage_model.predict_proba(base_df)[0])
+                    sage_sim = float(sage_model.predict_proba(sim_df)[0])
                 sage_p = max(sage_base, sage_sim)
                 results["sage_prob"] = sage_p
                 probs.append(sage_p)
@@ -248,29 +294,117 @@ class BankingService:
             except Exception as e:
                 print(f"Error predicting with GraphSAGE: {e}")
 
-        # 3. Combined (XGBoost + GraphSAGE) Ensemble Risk
-        if "Combined (XGBoost + GraphSAGE)" in self.models:
+        # 3. GATv2 Bidirectional Attention GNN Risk
+        if "GATv2" in self.models:
             try:
-                comb_model = self.models["Combined (XGBoost + GraphSAGE)"]
-                if "XGBoost" in results["models_evaluated"] and "GraphSAGE" in results["models_evaluated"]:
-                    comb_p = float(comb_model.xgb_weight * results["xgb_prob"] + comb_model.sage_weight * results["sage_prob"])
+                gat_model = self.models["GATv2"]
+                if sub_base is not None and sub_sim is not None:
+                    gat_base = float(gat_model.predict_proba(sub_base["X_sub"], sub_base["edge_index"])[sub_base["target_idx"]])
+                    gat_sim = float(gat_model.predict_proba(sub_sim["X_sub"], sub_sim["edge_index"])[sub_sim["target_idx"]])
                 else:
-                    comb_base = float(comb_model.predict_proba(base_df)[0])
-                    comb_sim = float(comb_model.predict_proba(sim_df)[0])
-                    comb_p = max(comb_base, comb_sim)
-                results["combined_prob"] = comb_p
-                probs.append(comb_p)
-                results["models_evaluated"].append("Combined (XGBoost + GraphSAGE)")
+                    gat_base = float(gat_model.predict_proba(base_df)[0])
+                    gat_sim = float(gat_model.predict_proba(sim_df)[0])
+                gat_p = max(gat_base, gat_sim)
+                results["gat_prob"] = gat_p
+                probs.append(gat_p)
+                results["models_evaluated"].append("GATv2")
             except Exception as e:
-                print(f"Error predicting with Combined Model: {e}")
+                print(f"Error predicting with GATv2: {e}")
 
-        if "Combined (XGBoost + GraphSAGE)" in results["models_evaluated"]:
-            results["highest_prob"] = results["combined_prob"]
+        # 4. Flagship Winning Hybrid: GATv2 -> XGBoost (+ instant TreeSHAP explanation!)
+        if GAT_TO_XGB_KEY in self.models:
+            try:
+                g2x = self.models[GAT_TO_XGB_KEY]
+                if sub_base is not None and sub_sim is not None:
+                    p_b = float(g2x.predict_proba(sub_base["X_sub"], sub_base["edge_index"])[sub_base["target_idx"]])
+                    p_s = float(g2x.predict_proba(sub_sim["X_sub"], sub_sim["edge_index"])[sub_sim["target_idx"]])
+                    use_sub = sub_sim if p_s >= p_b else sub_base
+                    results["shap_explanation"] = g2x.explain_target_shap(
+                        use_sub["X_sub"], use_sub["edge_index"], target_idx=use_sub["target_idx"], top_k=8
+                    )
+                else:
+                    p_b = float(g2x.predict_proba(base_df)[0])
+                    p_s = float(g2x.predict_proba(sim_df)[0])
+                    use_df = sim_df if p_s >= p_b else base_df
+                    results["shap_explanation"] = g2x.explain_target_shap(use_df, None, target_idx=0, top_k=8)
+                g2x_p = max(p_b, p_s)
+                results["gat_to_xgb_prob"] = g2x_p
+                probs.append(g2x_p)
+                results["models_evaluated"].append(GAT_TO_XGB_KEY)
+            except Exception as e:
+                print(f"Error predicting with GATv2 -> XGBoost: {e}")
+
+        # Fallback TreeSHAP on standalone XGBoost if GATv2 -> XGBoost isn't loaded
+        if results["shap_explanation"] is None and "XGBoost" in self.models:
+            try:
+                shap_df_input = sim_df if xgb_sim >= xgb_base else base_df
+                results["shap_explanation"] = explain_account_shap(self.models["XGBoost"], shap_df_input, top_k=8)
+                results["shap_model_name"] = "XGBoost"
+            except Exception:
+                pass
+
+        if GAT_TO_XGB_KEY in results["models_evaluated"]:
+            results["highest_prob"] = results["gat_to_xgb_prob"]
         else:
             results["highest_prob"] = float(np.mean(probs)) if probs else 0.0
 
         results["ensemble_prob"] = results["highest_prob"]
         return results
+
+    def build_dual_alerts(
+        self,
+        account: Dict[str, Any],
+        transfer_id: str,
+        amount: float,
+        laundering_probability: float,
+        forensic_reasons: List[str],
+        shap_reasons: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Phase 9 Dual-Audience Alert Generator:
+          1. Bank / Compliance Officer Alert: Full technical risk score, typology, TreeSHAP drivers,
+             and decision-support reminder (for human review & SAR filing).
+          2. Account Holder Verification Notice: Polite, non-accusatory temporary freeze alert
+             that protects against tipping-off while asking the customer to verify identity.
+        """
+        acc_id = account.get("account_id", "Unknown")
+        holder_name = account.get("entity_name") or "Valued Account Holder"
+        bank_name = account.get("bank_name") or "Partner Bank"
+        typology = account.get("pattern_type") or "NONE"
+
+        bank_alert = {
+            "audience": "Bank / Compliance Officer",
+            "severity": "CRITICAL" if laundering_probability >= 0.70 else "HIGH",
+            "transfer_id": transfer_id,
+            "account_id": acc_id,
+            "bank_name": bank_name,
+            "risk_pct": round(laundering_probability * 100.0, 1),
+            "suspected_typology": typology,
+            "forensic_reasons": forensic_reasons,
+            "shap_reasons": shap_reasons,
+            "summary": (
+                f"Account {acc_id} ({bank_name}) was automatically frozen after scoring "
+                f"{laundering_probability * 100:.1f}% risk on a ${amount:,.2f} transfer."
+            ),
+            "disclaimer": (
+                "Decision-Support Notice: AI risk scores and SHAP/GNNExplainer outputs assist "
+                "compliance investigators and do NOT constitute legal proof of wrongdoing."
+            ),
+        }
+
+        customer_alert = {
+            "audience": "Account Holder",
+            "account_id": acc_id,
+            "holder_name": holder_name,
+            "title": "Temporary Account Security Hold",
+            "message": (
+                f"Dear {holder_name}, your outgoing transfer of ${amount:,.2f} (Ref: {transfer_id}) "
+                f"has been paused and account {acc_id} has been temporarily frozen for routine "
+                f"security verification. Please contact {bank_name} Customer Support or visit a branch "
+                f"with valid ID to verify this activity and reactivate your account."
+            ),
+        }
+        return {"bank_alert": bank_alert, "customer_alert": customer_alert}
 
     def generate_forensic_reasons(
         self,
@@ -376,7 +510,8 @@ class BankingService:
         payment_format: str = "ACH",
         payment_currency: str = "US Dollar",
         blocking_threshold: float = 0.50,
-        warning_threshold: float = 0.70
+        warning_threshold: float = 0.70,
+        gatekeeper_model: str = GAT_TO_XGB_KEY,
     ) -> Dict[str, Any]:
         """
         Execute an inter-account transfer with real-time AML compliance screening:
@@ -425,15 +560,28 @@ class BankingService:
                 "message": f"Recipient account '{to_account_id}' was not found in the banking registry."
             }
 
-        # Evaluate real-time AML risk across all calibrated models
+        # Evaluate real-time AML risk across our 4 final models (Flagship: GATv2 -> XGBoost)
         risk_eval = self.evaluate_aml_risk(sender, amount, payment_format)
-        laundering_probability = risk_eval["highest_prob"]
+        gatekeeper_map = {
+            GAT_TO_XGB_KEY: risk_eval["gat_to_xgb_prob"],
+            "XGBoost": risk_eval["xgb_prob"],
+            "GATv2": risk_eval["gat_prob"],
+            "GraphSAGE": risk_eval["sage_prob"],
+        }
+        selected_prob = gatekeeper_map.get(gatekeeper_model, risk_eval["highest_prob"])
+        laundering_probability = selected_prob if selected_prob > 0 else risk_eval["highest_prob"]
+        risk_eval["gatekeeper_model"] = gatekeeper_model
+        shap_exp = risk_eval.get("shap_explanation")
+        shap_reasons = shap_exp["plain_reasons"] if shap_exp else []
 
         # 2. Check if sender is ALREADY blocked from a previous compliance intercept
         if int(sender.get("is_blocked", 0) or 0) == 1:
             reason = sender.get("block_reason") or "AML compliance restriction"
             forensic_reasons = self.generate_forensic_reasons(sender, amount, payment_format)
             primary_reason = forensic_reasons[0] if forensic_reasons else "Prior AML compliance lockdown"
+            dual_alerts = self.build_dual_alerts(
+                sender, transfer_id, amount, laundering_probability, forensic_reasons, shap_reasons
+            )
             self.db.record_banking_transfer({
                 "transfer_id": transfer_id,
                 "timestamp": timestamp,
@@ -444,10 +592,10 @@ class BankingService:
                 "payment_format": payment_format,
                 "status": "BLOCKED",
                 "laundering_probability": laundering_probability,
-                "rf_prob": 0.0,
+                "gat_to_xgb_prob": risk_eval["gat_to_xgb_prob"],
                 "xgb_prob": risk_eval["xgb_prob"],
                 "sage_prob": risk_eval["sage_prob"],
-                "combined_prob": risk_eval["combined_prob"],
+                "gat_prob": risk_eval["gat_prob"],
                 "risk_decision": "SENDER_ALREADY_BLOCKED",
                 "reason": f"Sender account blocked: {primary_reason}"
             })
@@ -466,6 +614,10 @@ class BankingService:
                 "block_reason": reason,
                 "primary_reason": primary_reason,
                 "forensic_reasons": forensic_reasons,
+                "shap_reasons": shap_reasons,
+                "shap_explanation": shap_exp,
+                "bank_alert": dual_alerts["bank_alert"],
+                "customer_alert": dual_alerts["customer_alert"],
                 "from_account": from_account_id,
                 "to_account": to_account_id
             }
@@ -485,10 +637,10 @@ class BankingService:
                 "payment_format": payment_format,
                 "status": "BLOCKED",
                 "laundering_probability": laundering_probability,
-                "rf_prob": 0.0,
+                "gat_to_xgb_prob": risk_eval["gat_to_xgb_prob"],
                 "xgb_prob": risk_eval["xgb_prob"],
                 "sage_prob": risk_eval["sage_prob"],
-                "combined_prob": risk_eval["combined_prob"],
+                "gat_prob": risk_eval["gat_prob"],
                 "risk_decision": "RECIPIENT_BLOCKED",
                 "reason": f"Recipient account blocked: {r_primary}"
             })
@@ -507,6 +659,8 @@ class BankingService:
                 "block_reason": reason,
                 "primary_reason": r_primary,
                 "forensic_reasons": r_forensic,
+                "shap_reasons": shap_reasons,
+                "shap_explanation": shap_exp,
                 "from_account": from_account_id,
                 "to_account": to_account_id
             }
@@ -521,34 +675,37 @@ class BankingService:
                 "message": f"Insufficient funds: Available balance is ${sender_balance:,.2f}, required ${amount:,.2f}."
             }
 
-        # 5. Automated AML Compliance Gatekeeper: Block if risk >= blocking_threshold
+        # 5. Automated AML Compliance Gatekeeper: Freeze account & emit Dual Alerts if risk >= 50%
         if laundering_probability >= blocking_threshold:
             is_critical = laundering_probability >= warning_threshold
             forensic_reasons = self.generate_forensic_reasons(sender, amount, payment_format)
             primary_reason = forensic_reasons[0] if forensic_reasons else "Elevated Multivariate Laundering Risk"
             reasons_summary = " | ".join(forensic_reasons[:3])
+            dual_alerts = self.build_dual_alerts(
+                sender, transfer_id, amount, laundering_probability, forensic_reasons, shap_reasons
+            )
 
             if is_critical:
                 decision_code = "CRITICAL_WARNING_INTERCEPT"
                 block_msg = f"AML Intercept: {reasons_summary} [Risk: {laundering_probability*100:.1f}%]"
                 ret_msg = (
-                    f"[CRITICAL AML ALERT] Transaction Intercepted & Blocked! "
-                    f"Primary Forensic Cause: {primary_reason}. "
-                    f"Sender account {from_account_id} evaluated at {laundering_probability*100:.1f}% laundering risk and locked down."
+                    f"[CRITICAL AML ALERT] Transaction Intercepted & Account Frozen! "
+                    f"Primary Cause: {primary_reason}. "
+                    f"Sender account {from_account_id} scored {laundering_probability*100:.1f}% risk."
                 )
             else:
                 decision_code = "INTERCEPTED_AND_BLOCKED"
                 block_msg = f"AML Intercept: {reasons_summary} [Risk: {laundering_probability*100:.1f}%]"
                 ret_msg = (
-                    f"[AML INTERCEPT] Transaction Intercepted & Blocked! "
-                    f"Primary Forensic Cause: {primary_reason}. "
-                    f"Sender account {from_account_id} evaluated at {laundering_probability*100:.1f}% laundering risk (threshold: {blocking_threshold*100:.0f}%)."
+                    f"[AML INTERCEPT] Transaction Intercepted & Account Frozen! "
+                    f"Primary Cause: {primary_reason}. "
+                    f"Sender account {from_account_id} scored {laundering_probability*100:.1f}% risk (cutoff: {blocking_threshold*100:.0f}%)."
                 )
 
-            # Persist account lockdown in SQLite
+            # Persist automatic account freeze in SQLite
             self.db.set_account_block_status(from_account_id, is_blocked=1, reason=block_msg)
 
-            # Log blocked transfer attempt in audit ledger
+            # Log blocked transfer attempt with all 4 model scores in audit ledger
             self.db.record_banking_transfer({
                 "transfer_id": transfer_id,
                 "timestamp": timestamp,
@@ -559,10 +716,10 @@ class BankingService:
                 "payment_format": payment_format,
                 "status": "BLOCKED",
                 "laundering_probability": laundering_probability,
-                "rf_prob": 0.0,
+                "gat_to_xgb_prob": risk_eval["gat_to_xgb_prob"],
                 "xgb_prob": risk_eval["xgb_prob"],
                 "sage_prob": risk_eval["sage_prob"],
-                "combined_prob": risk_eval["combined_prob"],
+                "gat_prob": risk_eval["gat_prob"],
                 "risk_decision": decision_code,
                 "reason": block_msg
             })
@@ -581,6 +738,10 @@ class BankingService:
                 "block_reason": block_msg,
                 "primary_reason": primary_reason,
                 "forensic_reasons": forensic_reasons,
+                "shap_reasons": shap_reasons,
+                "shap_explanation": shap_exp,
+                "bank_alert": dual_alerts["bank_alert"],
+                "customer_alert": dual_alerts["customer_alert"],
                 "from_account": from_account_id,
                 "to_account": to_account_id
             }
@@ -636,8 +797,9 @@ class BankingService:
             INSERT INTO banking_transfers (
                 transfer_id, timestamp, from_account, to_account, amount,
                 payment_currency, payment_format, status,
-                laundering_probability, rf_prob, xgb_prob, sage_prob, combined_prob, risk_decision, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, 0.0, ?, ?, ?, 'PASSED_COMPLIANCE', 'Transaction within acceptable AML risk limits')
+                laundering_probability, gat_to_xgb_prob, xgb_prob, sage_prob, gat_prob,
+                risk_decision, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, 'PASSED_COMPLIANCE', 'Transaction within acceptable AML risk limits')
             """, (
                 transfer_id,
                 timestamp,
@@ -647,9 +809,10 @@ class BankingService:
                 payment_currency,
                 payment_format,
                 laundering_probability,
+                risk_eval["gat_to_xgb_prob"],
                 risk_eval["xgb_prob"],
                 risk_eval["sage_prob"],
-                risk_eval["combined_prob"]
+                risk_eval["gat_prob"],
             ))
 
             conn.commit()

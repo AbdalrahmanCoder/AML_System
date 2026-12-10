@@ -1,13 +1,15 @@
 """
-Streamlit AML Investigation, Core Banking & Real-Time Detection Dashboard.
+Streamlit AML Investigation, Core Banking, Real-Time Detection & Dual-XAI Dashboard (Phases 1–9).
 Architecture & Views:
-  1. System Overview: Executive KPIs, ROC-AUC / PR-AUC model benchmarks, and laundering typology distribution.
-  2. Exploratory Data Analysis (EDA): Mathematical deep-dive into ROC-AUC & PR-AUC, 5-stage skewed-data balancing,
-     BSA $10,000 CTR smurfing analysis, payment channel risk rates, typology ring taxonomy, and graph correlations.
-  3. Core Banking & Transfers: Real-time interbank transfer execution, searchable 206,239-account dropdowns,
-     factual forensic block reasons, persistent compliance state across page switches, and one-click Reset Demo.
+  1. System Overview: Executive KPIs, strictly ROC-AUC & PR-AUC benchmarks (4 models), and typology breakdown.
+  2. Exploratory Data Analysis (EDA): Why only ROC-AUC & PR-AUC are used, class-imbalance strategy,
+     BSA $10,000 smurfing analysis, payment channel risk rates, typology ring taxonomy, and correlations.
+  3. Core Banking & Transfers: Live transfer screening across XGBoost, GraphSAGE, GATv2, and Combined Hybrid,
+     automatic >= 50% account freeze with Dual-Audience Alerts (Bank Officer + Account Holder), TreeSHAP, and GNNExplainer.
   4. Suspicious Accounts & Transaction Explorer: Interactive SQL inspection of accounts and payment flows.
-  5. Live ML Inference, Model Benchmarks & Explainability (XAI): Live probability scoring and feature attributions.
+  5. Live ML Inference: Real-time 2-hop GNN + XGBoost scoring paired with live TreeSHAP & GNNExplainer plots.
+  6. Model Benchmarks: Strictly PR-AUC & ROC-AUC tables, bar charts, and unseen test Precision-Recall & ROC curves.
+  7. Explainability & Typologies: Global TreeSHAP/GNN rankings + interactive Dual-XAI Account Inspector.
 """
 import streamlit as st
 import pandas as pd
@@ -19,8 +21,9 @@ import sys
 from pathlib import Path
 import matplotlib.pyplot as plt
 import seaborn as sns
+from sklearn.metrics import precision_recall_curve, roc_curve, auc, average_precision_score
 
-# Setup paths
+# Setup paths so local `src/` modules import cleanly from any working directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -29,9 +32,12 @@ import importlib
 for _mod_name in [
     "config",
     "src.database.db_manager",
+    "src.models.graph_utils",
     "src.models.xgboost_model",
     "src.models.graphsage_model",
-    "src.models.combined_model",
+    "src.models.gat_model",
+    "src.models.stacked_model",
+    "src.models.explainer",
     "src.banking.banking_service",
 ]:
     if _mod_name in sys.modules:
@@ -43,10 +49,18 @@ FEATURE_METADATA = getattr(config, "FEATURE_METADATA", {})
 format_feature_name = getattr(config, "format_feature_name", lambda x: FEATURE_METADATA.get(x, {}).get("label", x.replace("_", " ").title()))
 
 from src.database.db_manager import AMLDatabase
+from src.models.graph_utils import extract_local_ego_subgraph
 from src.models.xgboost_model import AMLXGBoost
 from src.models.graphsage_model import AMLGraphSAGE
-from src.models.combined_model import AMLCombinedXGBoostGraphSAGE
-from src.banking.banking_service import BankingService
+from src.models.gat_model import AMLGATv2
+from src.models.stacked_model import AMLGATToXGBoost
+from src.models.explainer import (
+    explain_account_shap,
+    plot_shap_waterfall_bar,
+    explain_account_gnn,
+    plot_gnn_explanation,
+)
+from src.banking.banking_service import BankingService, GAT_TO_XGB_KEY
 
 # Page configuration
 st.set_page_config(
@@ -149,6 +163,13 @@ def get_db():
 
 @st.cache_resource
 def load_all_models(_cache_buster: float = 0.0):
+    """
+    Load our 4 final AML models from disk once and keep them cached in memory:
+      1. XGBoost          (standalone tabular behavior rules)
+      2. GraphSAGE        (standalone baseline directed GNN)
+      3. GATv2            (standalone bidirectional attention GNN)
+      4. GATv2 -> XGBoost (flagship winning Graph-to-Table hybrid)
+    """
     models = {}
     xgb_path = SAVED_MODELS_DIR / "xgboost.joblib"
     if xgb_path.exists():
@@ -158,14 +179,23 @@ def load_all_models(_cache_buster: float = 0.0):
     if sage_path.exists():
         models["GraphSAGE"] = AMLGraphSAGE.load(sage_path)
 
-    comb_path = SAVED_MODELS_DIR / "combined_model.joblib"
-    if comb_path.exists():
-        models["Combined (XGBoost + GraphSAGE)"] = AMLCombinedXGBoostGraphSAGE.load(comb_path)
+    gat_path = SAVED_MODELS_DIR / "gatv2.pt"
+    if gat_path.exists():
+        models["GATv2"] = AMLGATv2.load(gat_path)
+
+    g2x_path = SAVED_MODELS_DIR / "gat_to_xgb.joblib"
+    if g2x_path.exists():
+        models[GAT_TO_XGB_KEY] = AMLGATToXGBoost.load(g2x_path)
+
     return models
 
 db = get_db()
-_comb_file = SAVED_MODELS_DIR / "combined_model.joblib"
-_mtime = _comb_file.stat().st_mtime if _comb_file.exists() else 0.0
+# Cache-bust automatically whenever newly trained model files are saved on disk
+_model_files = [
+    SAVED_MODELS_DIR / f
+    for f in ("gat_to_xgb.joblib", "gatv2.pt", "graphsage.pt", "xgboost.joblib")
+]
+_mtime = max((p.stat().st_mtime for p in _model_files if p.exists()), default=0.0)
 models = load_all_models(_mtime)
 
 # Initialize Banking Service directly (not cached, uses cached db and models)
@@ -369,11 +399,12 @@ if menu == "📊 System Overview":
         st.metric("Total Settled Volume", f"${b_stats['total_volume']:,.2f}")
 
     st.divider()
-    st.subheader("Model Performance Summary")
+    st.subheader("Model Performance Summary (PR-AUC, ROC-AUC & F1-Score)")
     metrics_df = db.get_model_metrics()
     if not metrics_df.empty:
         metrics_overview = metrics_df.sort_values(by="pr_auc", ascending=False).reset_index(drop=True)
-        st.dataframe(metrics_overview[["model_name", "roc_auc", "pr_auc"]], use_container_width=True)
+        cols_ov = [c for c in ["model_name", "roc_auc", "pr_auc", "f1_score"] if c in metrics_overview.columns]
+        st.dataframe(metrics_overview[cols_ov], use_container_width=True, hide_index=True)
     
     st.subheader("Laundering Pattern Distribution (6,361 Suspicious Accounts)")
     with db.get_connection() as conn:
@@ -476,13 +507,14 @@ elif menu == "🔬 Exploratory Data Analysis (EDA)":
             | :--- | :--- | :--- | :--- |
             | **ROC-AUC** | Global ranking separation between all suspicious and legitimate accounts | Area under **TPR (Recall)** vs. **FPR** | ✅ **Global Discrimination Metric** |
             | **PR-AUC** | Positive-class detection purity vs. coverage across all thresholds (ignores $TN$) | Area under **Precision** vs. **Recall** | 🏆 **Primary Decision & Calibration Metric** |
+            | **F1-Score** | Harmonic mean of Precision and Recall at the 50% automatic freeze threshold | $2 \\cdot \\frac{P \\cdot R}{P + R}$ at $t=0.50$ | ⚖️ **Operational Cutoff Metric** |
             """)
 
         st.markdown("---")
         st.subheader("📐 Deep Dive: How ROC-AUC and PR-AUC Work, What They Calculate & How They Are Calculated")
 
         st.markdown("""
-        Every ML model in this platform (**XGBoost**, **GraphSAGE**, and **Combined**) outputs a continuous laundering probability $\\hat{p}_i \\in [0, 1]$ for each account $i$.
+        Every ML model in this platform (**XGBoost**, **GraphSAGE**, **GATv2**, and **GATv2 -> XGBoost**) outputs a continuous laundering probability $\\hat{p}_i \\in [0, 1]$ for each account $i$.
         For any candidate decision threshold $t \\in [0, 1]$, accounts with $\\hat{p}_i \\ge t$ are flagged as **Suspicious ($1$)**, and accounts with $\\hat{p}_i < t$ are cleared as **Legitimate ($0$)**.
         At threshold $t$, predictions partition into four confusion-matrix counts:
         - **True Positives ($TP(t)$):** Confirmed launderers correctly flagged ($\\hat{p}_i \\ge t$ and $y_i = 1$).
@@ -523,14 +555,14 @@ elif menu == "🔬 Exploratory Data Analysis (EDA)":
             **How It Is Calculated Mathematically:**
             - Ordered across all ranked thresholds $n = 1, \\dots, N$ from highest probability to lowest, PR-AUC (Average Precision) is calculated as the weighted sum of precisions at each threshold, weighted by the incremental gain in recall:
             $$\\text{PR-AUC} = \\int_{0}^{1} P(R)\\,dR = \\sum_{n=1}^{N} \\left(\\text{Recall}_n - \\text{Recall}_{n-1}\\right) \\times \\text{Precision}_n$$
-            - A random guesser achieves a PR-AUC equal only to the base positive rate ($0.0308$ on accounts, $0.0010$ on transactions), whereas our **Combined (XGBoost + GraphSAGE)** model achieves **>0.88 PR-AUC**.
+            - A random guesser achieves a PR-AUC equal only to the base positive rate ($0.0308$ on accounts, $0.0010$ on transactions), whereas our flagship **`GATv2 -> XGBoost`** hybrid achieves **0.9006 PR-AUC** (and **0.9952 ROC-AUC** / **0.7892 F1-Score**) on the unseen test split.
             """)
 
         st.info(
-            "🎯 **How PR-AUC Decides Which Account Is Laundering vs. Legitimate:**\n"
-            "1. **Training Objective:** XGBoost (`eval_metric='aucpr'`) and GraphSAGE are trained and selected to maximize area under the Precision-Recall curve.\n"
-            "2. **PR-Curve Threshold Selection & Probability Calibration:** For each model, we compute the full Precision-Recall curve on validation logits $z(x)$ to find the optimal threshold $z^*$ that maximizes the precision-recall balance. We then apply a monotonic logit calibration $P_{\\text{cal}}(x) = \\sigma((z(x) - b)/T)$ so that $z^*$ maps directly to the **50.0% (`0.50`) operational blocking boundary** while preserving 100% of ROC-AUC and PR-AUC.\n"
-            "3. **Balanced Ensemble Decision:** Because both `XGBoost` and `GraphSAGE` are calibrated onto the exact same PR-curve probability scale, the **Combined (XGBoost + GraphSAGE)** model blends them (`0.50 XGBoost + 0.50 GraphSAGE`) to achieve the highest overall **PR-AUC** and **ROC-AUC**, blocking any account with calibrated risk $\\ge 50\\%$."
+            "🎯 **How PR-AUC & Graph-to-Table Stacking Drive Decisions:**\n"
+            "1. **Training Objective:** XGBoost (`eval_metric='aucpr'`), GraphSAGE (Focal Loss), and GATv2 (Attention + Focal Loss) are trained strictly inside the 80% training split to maximize Precision-Recall separation.\n"
+            "2. **PR-Curve Probability Calibration:** For each model, we calibrate raw log-odds $z(x)$ strictly on training logits via $P_{\\text{cal}}(x) = \\sigma((z(x) - b)/T)$ so the optimal operating boundary maps cleanly onto **50.0% (`0.50`)** while preserving 100% of ROC-AUC and PR-AUC.\n"
+            "3. **Flagship `GATv2 -> XGBoost` Hybrid Decision:** Stage-1 GATv2 translates the directed 2-hop graph into 8 readable attention-weighted features (using 3-fold Out-of-Fold stacking with zero leakage), and Stage-2 XGBoost classifies all 38 features, automatically freezing any account with risk $\\ge 50\\%$ and triggering Dual-Audience Alerts + TreeSHAP / GNNExplainer."
         )
 
         st.markdown("---")
@@ -907,6 +939,8 @@ elif menu == "🏦 Core Banking & Transfers":
         st.session_state["saved_cb_currency"] = "US Dollar"
     if "saved_cb_threshold" not in st.session_state:
         st.session_state["saved_cb_threshold"] = 50
+    if "saved_cb_gatekeeper" not in st.session_state:
+        st.session_state["saved_cb_gatekeeper"] = GAT_TO_XGB_KEY
     if "saved_cb_desk_filter" not in st.session_state:
         st.session_state["saved_cb_desk_filter"] = "All Accounts (206,239)"
     if "saved_cb_desk_acc" not in st.session_state:
@@ -1162,13 +1196,23 @@ elif menu == "🏦 Core Banking & Transfers":
             st.session_state["saved_cb_threshold"] = int(aml_threshold_pct)
             aml_threshold = aml_threshold_pct / 100.0
 
+        # Gatekeeper model selector (defaults to our #1 winning hybrid: GATv2 -> XGBoost)
+        gk_choices = [GAT_TO_XGB_KEY, "XGBoost", "GATv2", "GraphSAGE"]
+        gk_idx = gk_choices.index(st.session_state["saved_cb_gatekeeper"]) if st.session_state["saved_cb_gatekeeper"] in gk_choices else 0
+        selected_gatekeeper = st.selectbox(
+            "Active AML Gatekeeper Model (Enforces Blocking Cutoff — All 4 Models Are Scored Below):",
+            gk_choices,
+            index=gk_idx,
+        )
+        st.session_state["saved_cb_gatekeeper"] = selected_gatekeeper
+
         if st.button("⚡ Execute Interbank Transfer", type="primary", use_container_width=True):
             if not sender_acc or not recipient_acc:
                 st.error("Both valid Sender and Recipient accounts must be provided.")
             elif sender_input.strip() == recipient_input.strip():
                 st.error("Sender and Recipient accounts must be distinct.")
             else:
-                with st.spinner("Screening transaction against calibrated ML models (XGBoost, GraphSAGE & Combined Ensemble)..."):
+                with st.spinner("Screening transfer across XGBoost, GraphSAGE, GATv2 & Flagship GATv2 -> XGBoost + TreeSHAP..."):
                     result = banking.execute_transfer(
                         from_account_id=sender_input.strip(),
                         to_account_id=recipient_input.strip(),
@@ -1176,9 +1220,12 @@ elif menu == "🏦 Core Banking & Transfers":
                         payment_format=tx_format,
                         payment_currency=tx_currency,
                         blocking_threshold=aml_threshold,
-                        warning_threshold=0.70
+                        warning_threshold=0.70,
+                        gatekeeper_model=selected_gatekeeper,
                     )
                 st.session_state["last_transfer_result"] = result
+                # Clear any previous GNNExplainer cache when a new transfer is executed
+                st.session_state.pop("cb_gnn_exp", None)
                 if result.get("status") == "BLOCKED":
                     st.session_state["saved_cb_desk_acc"] = sender_input.strip()
                 st.rerun()
@@ -1189,79 +1236,136 @@ elif menu == "🏦 Core Banking & Transfers":
             st.divider()
             st.subheader("🛡️ Real-Time AML Compliance Radar & Decision")
 
-            # Show Risk Metrics
+            # Show Risk Metrics for ALL 4 final models + Final Gatekeeper Decision
             risk_eval = result.get("risk_eval", {})
             highest_prob = result.get("laundering_probability", 0.0)
+            active_gk = risk_eval.get("gatekeeper_model", GAT_TO_XGB_KEY)
 
-            rc1, rc2, rc3, rc4 = st.columns(4)
+            rc1, rc2, rc3, rc4, rc5 = st.columns(5)
             with rc1:
-                st.metric("⚡ XGBoost Tabular Risk", f"{risk_eval.get('xgb_prob', 0.0)*100:.1f}%")
+                st.metric("⚡ XGBoost (Tabular)", f"{risk_eval.get('xgb_prob', 0.0)*100:.1f}%")
             with rc2:
-                st.metric("🕸️ GraphSAGE Graph Risk", f"{risk_eval.get('sage_prob', 0.0)*100:.1f}%")
+                st.metric("🕸️ GraphSAGE (GNN)", f"{risk_eval.get('sage_prob', 0.0)*100:.1f}%")
             with rc3:
-                comb_val = risk_eval.get('combined_prob', 0.0)
-                st.metric("🔮 Combined (XGB + SAGE)", f"{comb_val*100:.1f}%" if comb_val > 0 else f"{highest_prob*100:.1f}%")
+                st.metric("🎯 GATv2 (Attention)", f"{risk_eval.get('gat_prob', 0.0)*100:.1f}%")
             with rc4:
-                delta_text = f"+{(highest_prob - aml_threshold)*100:.1f}% over threshold" if highest_prob >= aml_threshold else f"{(aml_threshold - highest_prob)*100:.1f}% below threshold"
+                st.metric("🏆 GATv2 -> XGBoost", f"{risk_eval.get('gat_to_xgb_prob', 0.0)*100:.1f}%", delta="Winning Hybrid", delta_color="off")
+            with rc5:
+                delta_text = f"+{(highest_prob - aml_threshold)*100:.1f}% over cutoff" if highest_prob >= aml_threshold else f"{(aml_threshold - highest_prob)*100:.1f}% below cutoff"
                 delta_color = "inverse" if highest_prob >= aml_threshold else "normal"
-                st.metric("🚨 Final Laundering Risk", f"{highest_prob*100:.1f}%", delta=delta_text, delta_color=delta_color)
+                st.metric("🚨 Final Risk", f"{highest_prob*100:.1f}%", delta=delta_text, delta_color=delta_color)
 
-            st.caption("🎯 **Gatekeeper Intelligence:** Decision powered by PR-AUC optimized **Combined (XGBoost + GraphSAGE)** ensemble model.")
+            st.caption(f"🎯 **Active Enforcing Gatekeeper:** `{active_gk}` (cutoff = `{aml_threshold*100:.0f}%`) with live 2-hop graph translation and Phase 9 Dual XAI (`TreeSHAP` + `GNNExplainer`).")
 
             # Show Result Card
             if result["status"] == "BLOCKED":
                 is_crit = result.get("is_critical_warning") or (highest_prob >= 0.70)
                 forensic_reasons = result.get("forensic_reasons") or []
+                shap_reasons = result.get("shap_reasons") or []
                 primary_reason = result.get("primary_reason") or (forensic_reasons[0] if forensic_reasons else "Elevated Laundering Risk")
+                flagged_acc = result.get("from_account", sender_input.strip())
 
-                # Build HTML list of forensic reasons
-                reasons_items = "".join([f"<li style='margin-bottom:6px; line-height:1.4;'><b>{r.split('(')[0].strip()}:</b> {r.split('(', 1)[1].rstrip(')') if '(' in r else r}</li>" for r in forensic_reasons])
-                reasons_card = f"""
-                <div style="background: rgba(220, 38, 38, 0.15); border-left: 4px solid #ef4444; border-radius: 4px; padding: 12px 16px; margin: 12px 0;">
-                    <div style="font-weight: 700; color: #fca5a5; font-size: 0.95rem; margin-bottom: 8px;">🔍 Confirmed Forensic AML Block Reasons:</div>
-                    <ul style="margin: 0 0 0 18px; padding: 0; color: #fecdd3; font-size: 0.92rem;">
-                        {reasons_items}
-                    </ul>
-                </div>
-                """ if forensic_reasons else ""
+                # Build HTML list of factual forensic reasons + TreeSHAP AI drivers
+                reasons_items = "".join([
+                    f"<li style='margin-bottom:5px; line-height:1.4;'><b>{r.split('(')[0].strip()}:</b> {r.split('(', 1)[1].rstrip(')') if '(' in r else r}</li>"
+                    for r in forensic_reasons[:4]
+                ])
+                shap_items = "".join([
+                    f"<li style='margin-bottom:5px; line-height:1.4;'>{s}</li>"
+                    for s in shap_reasons[:4]
+                ])
 
+                # Phase 9 Dual-Audience Automated Alerts:
+                #   Left  -> Bank / Compliance Officer Alert (detailed ML, forensic & SHAP evidence)
+                #   Right -> Account Holder Verification Notice (polite, non-accusatory hold notice)
                 if is_crit:
-                    st.toast(f"🚨 AML Block: {primary_reason.split('(')[0].strip()}!", icon="⚠️")
-                    st.warning(f"⚠️ **Urgent Compliance Block ({primary_reason.split('(')[0].strip()}):** Account **{result.get('from_account', sender_input.strip())}** was blocked. Model Risk: **{highest_prob*100:.1f}%**.")
-                    st.html(f"""
-                    <div class="critical-alert-box">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <h3 style="margin-top:0; margin-bottom:0; color:#fca5a5;">🚨 URGENT AML COMPLIANCE WARNING & INTERCEPT</h3>
-                            <span style="background-color:#be123c; color:white; padding:4px 12px; border-radius:6px; font-weight:bold; font-size:0.85rem;">REASON: {primary_reason.split('(')[0].strip().upper()}</span>
-                        </div>
-                        <p style="font-size:1.1rem; margin-top:10px; margin-bottom:8px;"><b>Transfer Reference:</b> {result['transfer_id']}</p>
-                        <p style="font-size:1.05rem;">{result['message']}</p>
-                        {reasons_card}
-                        <hr style="border-color:#f43f5e; margin:12px 0;">
-                        <div style="font-size:0.95rem; color:#fecdd3;">
-                            <b>🚨 Regulatory Enforcement Action:</b> Sender account <code>{result.get('from_account', sender_input.strip())}</code> was locked down due to <b>{primary_reason}</b>.
-                            The transaction was intercepted, and the account status remains saved as <b><code>is_blocked = 1 (🔴 BLOCKED)</code></b> until unblocked in the <b>⚖️ Account & Compliance Desk</b> or via <b>🔄 Reset Demo</b>.
-                        </div>
-                    </div>
-                    """)
+                    st.toast(f"🚨 AML Freeze: {primary_reason.split('(')[0].strip()}!", icon="⚠️")
                 else:
-                    st.toast(f"⛔ AML Block: {primary_reason.split('(')[0].strip()}!", icon="⚠️")
+                    st.toast(f"⛔ AML Freeze: {primary_reason.split('(')[0].strip()}!", icon="⚠️")
+
+                alert_col_bank, alert_col_cust = st.columns([3, 2])
+                with alert_col_bank:
+                    box_class = "critical-alert-box" if is_crit else "intercept-box"
+                    badge_bg = "#be123c" if is_crit else "#991b1b"
+                    heading = "🏦 BANK / COMPLIANCE OFFICER ALERT (AUTO-FREEZE)" if not is_crit else "🚨 CRITICAL BANK / COMPLIANCE OFFICER ALERT (AUTO-FREEZE)"
                     st.html(f"""
-                    <div class="intercept-box">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <h3 style="margin-top:0; margin-bottom:0; color:#fca5a5;">⛔ TRANSACTION BLOCKED BY AML SYSTEM</h3>
-                            <span style="background-color:#991b1b; color:white; padding:4px 12px; border-radius:6px; font-weight:bold; font-size:0.85rem;">REASON: {primary_reason.split('(')[0].strip().upper()}</span>
+                    <div class="{box_class}">
+                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                            <h4 style="margin:0; color:#fca5a5;">{heading}</h4>
+                            <span style="background-color:{badge_bg}; color:white; padding:3px 10px; border-radius:6px; font-weight:bold; font-size:0.8rem;">RISK: {highest_prob*100:.1f}%</span>
                         </div>
-                        <p style="font-size:1.1rem; margin-top:10px; margin-bottom:8px;"><b>Transfer Reference:</b> {result['transfer_id']}</p>
-                        <p style="font-size:1.05rem;">{result['message']}</p>
-                        {reasons_card}
-                        <hr style="border-color:#ef4444; margin:12px 0;">
-                        <div style="font-size:0.95rem;">
-                            <b>Compliance Action:</b> Sender account <code>{result.get('from_account', sender_input.strip())}</code> was locked down due to <b>{primary_reason}</b> (Risk: {highest_prob*100:.1f}%, threshold: {aml_threshold*100:.0f}%).
-                            The account status remains saved as <b><code>is_blocked = 1 (🔴 BLOCKED)</code></b> until unblocked in the <b>⚖️ Account & Compliance Desk</b> or via <b>🔄 Reset Demo</b>.
+                        <p style="font-size:0.95rem; margin:10px 0 6px 0;"><b>Transfer Ref:</b> {result['transfer_id']} | <b>Frozen Account:</b> <code>{flagged_acc}</code></p>
+                        <p style="font-size:0.95rem; margin:0 0 10px 0;">{result['message']}</p>
+                        <div style="background: rgba(15, 23, 42, 0.45); border-left: 4px solid #ef4444; border-radius: 4px; padding: 10px 14px; margin: 8px 0;">
+                            <div style="font-weight:700; color:#fca5a5; font-size:0.88rem; margin-bottom:6px;">🔍 Forensic Behavioral Red Flags:</div>
+                            <ul style="margin:0 0 0 16px; padding:0; color:#fecdd3; font-size:0.86rem;">{reasons_items}</ul>
+                        </div>
+                        <div style="background: rgba(15, 23, 42, 0.45); border-left: 4px solid #f59e0b; border-radius: 4px; padding: 10px 14px; margin: 8px 0;">
+                            <div style="font-weight:700; color:#fde68a; font-size:0.88rem; margin-bottom:6px;">🧠 TreeSHAP AI Explanation (Top Risk Drivers):</div>
+                            <ul style="margin:0 0 0 16px; padding:0; color:#fef3c7; font-size:0.86rem;">{shap_items}</ul>
+                        </div>
+                        <div style="font-size:0.82rem; color:#cbd5e1; margin-top:8px;">
+                            <i>Decision-Support Notice: AI alerts & explanations assist human compliance officers and do not constitute legal proof of a crime. Account remains frozen (<code>is_blocked = 1</code>) until manually reactivated in the Compliance Desk or Reset Demo.</i>
                         </div>
                     </div>
                     """)
+
+                with alert_col_cust:
+                    cust_alert = result.get("customer_alert") or {
+                        "title": "Temporary Account Security Hold",
+                        "message": (
+                            f"Your transfer (Ref: {result['transfer_id']}) has been paused and account {flagged_acc} "
+                            f"has been temporarily frozen for routine security verification. Please contact bank support with valid ID."
+                        ),
+                    }
+                    st.html(f"""
+                    <div class="account-preview-card" style="border: 2px solid #f59e0b; margin-top: 12px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <h4 style="margin:0; color:#fde68a;">📱 ACCOUNT HOLDER NOTICE</h4>
+                            <span style="background-color:#d97706; color:white; padding:3px 9px; border-radius:6px; font-weight:bold; font-size:0.78rem;">TEMP HOLD</span>
+                        </div>
+                        <p style="font-size:0.95rem; font-weight:700; color:#f8fafc; margin:10px 0 6px 0;">{cust_alert.get('title', 'Temporary Account Security Hold')}</p>
+                        <p style="font-size:0.9rem; color:#e2e8f0; line-height:1.5;">{cust_alert.get('message', '')}</p>
+                        <hr style="border-color:#475569; margin:10px 0;">
+                        <div style="font-size:0.82rem; color:#94a3b8;">
+                            <b>Why this message stays polite & non-accusatory:</b> AML regulations prohibit "tipping off" a customer about active fraud investigations, so the account holder receives a standard identity-verification notice while the bank receives full AI forensics.
+                        </div>
+                    </div>
+                    """)
+
+                # Phase 9 Live XAI Investigation Box directly under the blocked transfer!
+                with st.expander("🧠 Phase 9 Live Dual-XAI Investigation (TreeSHAP Chart + GNNExplainer Subgraph)", expanded=True):
+                    x_col1, x_col2 = st.columns([1, 1])
+                    with x_col1:
+                        shap_lbl = risk_eval.get("shap_model_name", GAT_TO_XGB_KEY)
+                        st.markdown(f"#### 📊 TreeSHAP Explanation ({shap_lbl})")
+                        shap_exp = result.get("shap_explanation")
+                        if shap_exp is not None:
+                            shap_p_show = risk_eval.get("gat_to_xgb_prob", highest_prob) if shap_lbl == GAT_TO_XGB_KEY else risk_eval.get("xgb_prob", highest_prob)
+                            fig_shap = plot_shap_waterfall_bar(shap_exp, flagged_acc, shap_p_show)
+                            st.pyplot(fig_shap)
+                            plt.close(fig_shap)
+                        else:
+                            st.info("TreeSHAP explanation is unavailable.")
+
+                    with x_col2:
+                        st.markdown("#### 🕸️ GNNExplainer Suspicious Network Ring (GATv2)")
+                        st.caption("Click below to run GNNExplainer on this account's 2-hop transaction graph to highlight the exact suspicious counterparties and arrows.")
+                        gnn_choice_cb = "GATv2" if "GATv2" in models else "GraphSAGE"
+                        if st.button(f"🔍 Run GNNExplainer ({gnn_choice_cb}) on {flagged_acc}", key="btn_cb_gnn_exp", use_container_width=True):
+                            with st.spinner(f"Optimizing GNNExplainer edge mask on {flagged_acc}'s 2-hop network..."):
+                                st.session_state["cb_gnn_exp"] = explain_account_gnn(
+                                    models[gnn_choice_cb], db, flagged_acc, FEATURE_COLUMNS, epochs=80, max_nodes=40
+                                )
+                        if "cb_gnn_exp" in st.session_state and st.session_state["cb_gnn_exp"].get("target_account_id") == flagged_acc:
+                            gnn_res = st.session_state["cb_gnn_exp"]
+                            st.info(gnn_res["summary"])
+                            fig_gnn = plot_gnn_explanation(gnn_res)
+                            st.pyplot(fig_gnn)
+                            plt.close(fig_gnn)
+                            if not gnn_res["edges_df"].empty:
+                                st.dataframe(gnn_res["edges_df"].head(8), use_container_width=True, hide_index=True)
+
             elif result["status"] == "APPROVED":
                 st.toast("✅ Transfer approved and settled successfully!", icon="💸")
                 st.html(f"""
@@ -1283,14 +1387,12 @@ elif menu == "🏦 Core Banking & Transfers":
     # ---------------- TAB 2: AUDIT LEDGER ----------------
     with b_tabs[1]:
         st.subheader("📜 Banking Transfers Audit Ledger")
-        st.write("Complete audit log of all interbank transfers processed by the system, tracking AML risk scores and automated block decisions.")
+        st.write("Complete audit log of all interbank transfers processed by the system, tracking XGBoost, GraphSAGE, GATv2, and Flagship `GATv2 -> XGBoost` risk scores.")
 
         audit_limit = st.slider("Display records:", min_value=10, max_value=200, value=50, step=10)
         df_ledger = db.get_banking_transfers(limit=audit_limit)
 
         if not df_ledger.empty:
-            if "rf_prob" in df_ledger.columns:
-                df_ledger = df_ledger.drop(columns=["rf_prob"])
             st.dataframe(df_ledger, use_container_width=True)
         else:
             st.info("No transfers recorded in the audit ledger yet. Execute a transfer to see it logged here.")
@@ -1506,11 +1608,14 @@ elif menu == "💳 Transaction Explorer":
 
 
 # ----------------------------------------------------
-# 5. LIVE ML INFERENCE
+# 5. LIVE ML INFERENCE (WITH 2-HOP GNN + TREE-SHAP + GNNEXPLAINER)
 # ----------------------------------------------------
 elif menu == "🤖 Live ML Inference":
-    st.title("🤖 Live ML Models Prediction & Inference")
-    st.write("Direct internal Python calls to PR-AUC calibrated **XGBoost**, **GraphSAGE**, and **Combined (XGBoost + GraphSAGE)** models.")
+    st.title("🤖 Live ML Models Prediction & Dual Explainability")
+    st.write(
+        "Score any account live across our **4 final AML models** (**XGBoost**, **GraphSAGE**, **GATv2**, "
+        "and Flagship Hybrid **`GATv2 -> XGBoost`**) using real 2-hop graph translation, then inspect **why** via **TreeSHAP** and **GNNExplainer**."
+    )
 
     c_flt1, c_flt2 = st.columns([1, 2])
     with c_flt1:
@@ -1610,200 +1715,442 @@ elif menu == "🤖 Live ML Inference":
             })
         st.dataframe(pd.DataFrame(feat_display), use_container_width=True)
 
-    if st.button("🚀 Run Live ML Inference (Combined XGBoost + GraphSAGE)", type="primary"):
-        # 1. Primary Flagship Model: Combined XGBoost + GraphSAGE
-        comb_model = models.get("Combined (XGBoost + GraphSAGE)")
-        xgb_model = models.get("XGBoost")
-        sage_model = models.get("GraphSAGE")
+    if st.button("🚀 Run Live ML Inference (4 Final Models + TreeSHAP)", type="primary"):
+        # Extract the real 2-hop local ego-subgraph so GraphSAGE, GATv2, and GATv2 -> XGBoost run real message passing
+        with st.spinner("Extracting 2-hop transaction subgraph & scoring across XGBoost, GraphSAGE, GATv2 & GATv2 -> XGBoost..."):
+            sub_live = extract_local_ego_subgraph(db, selected_account, FEATURE_COLUMNS, num_hops=2, max_nodes=45)
+            X_sub = sub_live["X_sub"]
+            edge_idx_sub = sub_live["edge_index"]
+            t_idx = sub_live["target_idx"]
 
-        prob_comb = 0.0
-        th_comb = 0.50
-        if comb_model:
-            prob_comb = float(comb_model.predict_proba(input_df)[0])
-            th_comb = float(comb_model.optimal_threshold)
-            pred_comb = int(prob_comb >= th_comb)
-            
-            st.markdown("### 🔮 Flagship Model: Combined (XGBoost + GraphSAGE)")
-            st.caption("✨ Combines XGBoost tabular flow analysis with GraphSAGE neighborhood graph embeddings, calibrated on PR-AUC.")
+            xgb_model = models.get("XGBoost")
+            sage_model = models.get("GraphSAGE")
+            gat_model = models.get("GATv2")
+            g2x_model = models.get(GAT_TO_XGB_KEY)
 
-            cf1, cf2, cf3, cf4 = st.columns(4)
-            with cf1:
-                st.metric("Combined Laundering Risk", f"{prob_comb*100:.2f}%")
-            with cf2:
-                status_str = "🚨 SUSPICIOUS" if pred_comb == 1 else "✅ LEGITIMATE"
-                st.metric("Ensemble Classification", status_str)
-            with cf3:
-                st.metric("PR-AUC Calibrated Threshold", f"{th_comb*100:.1f}%")
-            with cf4:
-                st.metric("Component Blend", f"{comb_model.xgb_weight*100:.0f}% XGB + {comb_model.sage_weight*100:.0f}% SAGE")
-            st.divider()
+            prob_xgb = float(xgb_model.predict_proba(input_df)[0]) if xgb_model else 0.0
+            prob_sage = float(sage_model.predict_proba(X_sub, edge_idx_sub)[t_idx]) if sage_model else 0.0
+            prob_gat = float(gat_model.predict_proba(X_sub, edge_idx_sub)[t_idx]) if gat_model else 0.0
+            prob_g2x = float(g2x_model.predict_proba(X_sub, edge_idx_sub)[t_idx]) if g2x_model else prob_xgb
 
-        # 2. Individual Component Breakdown
-        st.markdown("### 🔬 Sub-Model Detection Breakdown")
-        res_cols = st.columns(2)
-        probs_list = []
-        if prob_comb > 0:
-            probs_list.append(prob_comb)
+            shap_live = explain_account_shap(xgb_model, input_df, top_k=8) if xgb_model else None
+            shap_g2x = g2x_model.explain_target_shap(X_sub, edge_idx_sub, target_idx=t_idx, top_k=8) if g2x_model else None
 
-        # Standalone XGBoost
-        if xgb_model:
-            prob_xgb = float(xgb_model.predict_proba(input_df)[0])
-            pred_xgb = int(prob_xgb >= 0.5)
-            probs_list.append(prob_xgb)
-            with res_cols[0]:
-                st.subheader("⚡ XGBoost (Tabular Flows)")
-                st.metric("Classification", "SUSPICIOUS" if pred_xgb == 1 else "LEGITIMATE")
-                st.metric("Laundering Probability", f"{prob_xgb*100:.2f}%")
+            st.session_state["live_ml_result"] = {
+                "account_id": selected_account,
+                "prob_xgb": prob_xgb,
+                "prob_sage": prob_sage,
+                "prob_gat": prob_gat,
+                "prob_g2x": prob_g2x,
+                "th_flagship": 0.50,
+                "num_nodes": len(sub_live["node_ids"]),
+                "num_edges": int(edge_idx_sub.size(1)),
+                "shap_exp": shap_live,
+                "shap_g2x": shap_g2x,
+            }
+            st.session_state.pop("live_gnn_exp", None)
 
-        # Standalone GraphSAGE
-        if sage_model:
-            prob_sage = float(sage_model.predict_proba(input_df)[0])
-            pred_sage = int(prob_sage >= 0.5)
-            probs_list.append(prob_sage)
-            with res_cols[1]:
-                st.subheader("🕸️ GraphSAGE (GNN Network)")
-                st.metric("Classification", "SUSPICIOUS" if pred_sage == 1 else "LEGITIMATE")
-                st.metric("Laundering Probability", f"{prob_sage*100:.2f}%")
+    # Display persisted inference + Dual XAI results for the currently selected account
+    if "live_ml_result" in st.session_state and st.session_state["live_ml_result"]["account_id"] == selected_account:
+        lr = st.session_state["live_ml_result"]
+        prob_flag = lr["prob_g2x"]
+        th_flag = lr.get("th_flagship", 0.50)
+        pred_flag = int(prob_flag >= th_flag)
+
+        st.markdown("### 🏆 Flagship Winning Hybrid: GATv2 -> XGBoost")
+        st.caption(
+            f"✨ Scored on a live 2-hop subgraph ({lr['num_nodes']} connected accounts, {lr['num_edges']} directed links): "
+            f"GATv2 translates the directed network into 8 attention-weighted columns, then XGBoost classifies all 38 features."
+        )
+
+        cf1, cf2, cf3, cf4 = st.columns(4)
+        with cf1:
+            st.metric("GATv2 -> XGBoost Risk", f"{prob_flag*100:.2f}%")
+        with cf2:
+            st.metric("Hybrid Classification", "🚨 SUSPICIOUS" if pred_flag == 1 else "✅ LEGITIMATE")
+        with cf3:
+            st.metric("Auto-Freeze Cutoff", f"{th_flag*100:.1f}%")
+        with cf4:
+            st.metric("Architecture", "30 Tabular + 8 GATv2 Cols")
+
+        st.divider()
+        st.markdown("### 🔬 Standalone Model Breakdown (3 Base Models)")
+        c_xgb, c_sage, c_gat = st.columns(3)
+        with c_xgb:
+            st.subheader("⚡ XGBoost (Tabular)")
+            st.metric("Decision", "🚨 SUSPICIOUS" if lr["prob_xgb"] >= 0.50 else "✅ LEGITIMATE")
+            st.metric("Laundering Probability", f"{lr['prob_xgb']*100:.2f}%")
+        with c_sage:
+            st.subheader("🕸️ GraphSAGE (Baseline GNN)")
+            st.metric("Decision", "🚨 SUSPICIOUS" if lr["prob_sage"] >= 0.50 else "✅ LEGITIMATE")
+            st.metric("Laundering Probability", f"{lr['prob_sage']*100:.2f}%")
+        with c_gat:
+            st.subheader("🎯 GATv2 (Attention GNN)")
+            st.metric("Decision", "🚨 SUSPICIOUS" if lr["prob_gat"] >= 0.50 else "✅ LEGITIMATE")
+            st.metric("Laundering Probability", f"{lr['prob_gat']*100:.2f}%")
 
         # Threshold compliance rule summary
-        eval_p = prob_comb if prob_comb > 0 else (max(probs_list) if probs_list else 0.0)
         st.divider()
-        if eval_p >= 0.50:
-            st.error(f"🚨 **Automated Banking Rule Triggered:** Laundering probability is **{eval_p*100:.2f}%** (≥ 50.0%). In the Banking System, transfers from this account will be intercepted and restricted.")
+        if prob_flag >= 0.50:
+            st.error(f"🚨 **Automated Banking Rule Triggered:** Flagship `GATv2 -> XGBoost` risk is **{prob_flag*100:.2f}%** (≥ 50.0%). Transfers from this account are automatically frozen and Dual Alerts are sent.")
         else:
-            st.success(f"✅ **Automated Banking Rule Passed:** Laundering probability is **{eval_p*100:.2f}%** (< 50.0%). This account is permitted to transact in the Banking System.")
+            st.success(f"✅ **Automated Banking Rule Passed:** Flagship `GATv2 -> XGBoost` risk is **{prob_flag*100:.2f}%** (< 50.0%). Transfers settle normally.")
+
+        # Phase 9 Dual Explainability Panel (TreeSHAP + GNNExplainer)
+        st.divider()
+        st.markdown("### 🧠 Phase 9 Dual Explainability: Why Did the Models Score This Account?")
+        st.caption("Governance Reminder: SHAP and GNNExplainer are decision-support tools to help investigators review alerts faster—not legal proof of a crime.")
+
+        dx1, dx2 = st.columns([1, 1])
+        with dx1:
+            st.markdown("#### 📊 1. TreeSHAP Explanation (Tabular & GATv2-Translated Features)")
+            shap_choices = [m for m, k in [
+                (GAT_TO_XGB_KEY, "shap_g2x"),
+                ("XGBoost", "shap_exp"),
+            ] if lr.get(k) is not None]
+            if shap_choices:
+                chosen_shap_m = st.radio("Select Model for TreeSHAP:", shap_choices, horizontal=True, key="live_shap_choice")
+                shap_map = {
+                    GAT_TO_XGB_KEY: (lr.get("shap_g2x"), lr.get("prob_g2x", 0.0)),
+                    "XGBoost": (lr.get("shap_exp"), lr.get("prob_xgb", 0.0)),
+                }
+                active_shap, active_p = shap_map[chosen_shap_m]
+                fig_s = plot_shap_waterfall_bar(active_shap, f"{selected_account} [{chosen_shap_m}]", active_p)
+                st.pyplot(fig_s)
+                plt.close(fig_s)
+                st.markdown("**Plain-English Risk Drivers:**")
+                for reason_line in active_shap["plain_reasons"]:
+                    st.markdown(f"- {reason_line}")
+            else:
+                st.info("No XGBoost-based model loaded for TreeSHAP.")
+
+        with dx2:
+            st.markdown("#### 🕸️ 2. GNNExplainer (Suspicious Network Ring)")
+            avail_gnns = [m for m in ("GATv2", "GraphSAGE") if m in models]
+            if avail_gnns:
+                chosen_gnn = st.radio("Select GNN to Explain:", avail_gnns, horizontal=True, key="live_gnn_choice")
+                if st.button(f"🔍 Run GNNExplainer on {selected_account} ({chosen_gnn})", key="btn_live_gnn", use_container_width=True):
+                    with st.spinner(f"Running GNNExplainer mask optimization on {chosen_gnn}..."):
+                        st.session_state["live_gnn_exp"] = explain_account_gnn(
+                            models[chosen_gnn], db, selected_account, FEATURE_COLUMNS, epochs=80, max_nodes=45
+                        )
+                        st.session_state["live_gnn_exp"]["model_used"] = chosen_gnn
+
+                if "live_gnn_exp" in st.session_state and st.session_state["live_gnn_exp"].get("target_account_id") == selected_account:
+                    gexp = st.session_state["live_gnn_exp"]
+                    st.info(f"**[{gexp.get('model_used', chosen_gnn)}]** {gexp['summary']}")
+                    fig_g = plot_gnn_explanation(gexp)
+                    st.pyplot(fig_g)
+                    plt.close(fig_g)
+                    if not gexp["edges_df"].empty:
+                        st.markdown("**Top Flagged Transaction Arrows:**")
+                        st.dataframe(gexp["edges_df"].head(10), use_container_width=True, hide_index=True)
+            else:
+                st.info("No GNN model loaded for GNNExplainer.")
 
 
 # ----------------------------------------------------
-# 6. MODEL BENCHMARKS
+# 6. MODEL BENCHMARKS (PR-AUC, ROC-AUC & F1-SCORE)
 # ----------------------------------------------------
 elif menu == "📈 Model Benchmarks":
-    st.title("📈 Machine Learning Model Benchmarks")
-    st.write("Threshold-independent ranking evaluation metrics (**ROC-AUC** and **PR-AUC**) stored in SQLite (`model_metrics` table).")
+    st.title("📈 Phase 8 Model Benchmarks (PR-AUC, ROC-AUC & F1-Score)")
+    st.write(
+        "Unseen 20% test-split evaluation using **PR-AUC (Primary)**, **ROC-AUC**, and **F1-Score (at 50% freeze cutoff)** across our **4 final AML models**: "
+        "**XGBoost**, **GraphSAGE**, **GATv2**, and Flagship Hybrid **`GATv2 -> XGBoost`**."
+    )
 
-    # PR-AUC Focus Rationale Banner
+    # Evaluation Rationale Banner
     st.info("""
-    🎯 **Primary Evaluation Focus: Precision-Recall AUC (PR-AUC) & ROC-AUC**
-    - **Why Point Metrics Are Excluded:** In AML surveillance where laundering accounts for **~0.1% of transactions**, raw accuracy is dominated by True Negatives ($TN$) and single-threshold metrics depend on an arbitrary cutoff.
-    - **PR-AUC (Primary Decision Metric):** Evaluates **Precision** (avoiding false alarms) against **Recall** (catching real money launderers) across all thresholds while completely ignoring $TN$.
-    - **ROC-AUC (Global Ranking Metric):** Evaluates the probability that a randomly selected laundering account receives a higher risk score than a randomly selected legitimate account ($P(\\hat{p}_1 > \\hat{p}_0)$).
+    🎯 **Evaluation Metrics: PR-AUC (Primary), ROC-AUC & F1-Score**
+    - **PR-AUC (Primary Metric):** Measures precision vs. recall across all thresholds while completely ignoring True Negatives ($TN$).
+    - **ROC-AUC (Global Ranking Metric):** Measures pairwise separation ($P(\\hat{p}_1 > \\hat{p}_0)$) across all thresholds.
+    - **F1-Score (Operational Cutoff Metric):** Harmonic mean of Precision and Recall evaluated directly at our **50% (`0.50`) automatic account-freeze threshold**.
     """)
 
     metrics_df = db.get_model_metrics()
     if not metrics_df.empty:
-        # Sort by PR-AUC descending to put the best imbalanced detector at top
+        # Sort by PR-AUC descending so the strongest imbalanced detector sits at the top
         metrics_sorted = metrics_df.sort_values(by="pr_auc", ascending=False).reset_index(drop=True)
-        st.dataframe(metrics_sorted[["model_name", "roc_auc", "pr_auc"]], use_container_width=True)
+        metric_cols = [c for c in ["model_name", "roc_auc", "pr_auc", "f1_score"] if c in metrics_sorted.columns]
+        st.dataframe(metrics_sorted[metric_cols], use_container_width=True, hide_index=True)
 
-        col_ch1, col_ch2 = st.columns(2)
+        col_ch1, col_ch2, col_ch3 = st.columns(3)
         with col_ch1:
-            st.subheader("🎯 PR-AUC (Precision-Recall AUC) Comparison")
+            st.subheader("🎯 PR-AUC (Primary)")
             st.bar_chart(metrics_sorted.set_index("model_name")["pr_auc"])
-            st.caption("Primary metric: measures positive-class precision-recall trade-off under extreme class imbalance.")
+            st.caption("Measures precision-recall trade-off under extreme AML class imbalance.")
 
         with col_ch2:
-            st.subheader("📈 ROC-AUC (Global Ranking Discrimination)")
+            st.subheader("📈 ROC-AUC")
             st.bar_chart(metrics_sorted.set_index("model_name")["roc_auc"])
-            st.caption("Secondary metric: measures global pairwise ranking separation between suspicious and legitimate accounts.")
+            st.caption("Measures global pairwise ranking separation between laundering and legitimate accounts.")
 
-        st.subheader("ROC-AUC vs. PR-AUC Comparison Across Models")
-        chart_data = metrics_sorted[["model_name", "pr_auc", "roc_auc"]].set_index("model_name")
-        st.bar_chart(chart_data)
+        with col_ch3:
+            st.subheader("⚖️ F1-Score (50% Cutoff)")
+            if "f1_score" in metrics_sorted.columns:
+                st.bar_chart(metrics_sorted.set_index("model_name")["f1_score"])
+            st.caption("Measures Precision-Recall balance right at the 50% automatic freeze threshold.")
+
+        # Real Unseen Test Precision-Recall Curves & ROC Curves from SQLite `model_predictions`
+        st.divider()
+        st.subheader("📉 Unseen 20% Test-Split Curves: Precision-Recall & ROC")
+        preds_df = db.get_model_predictions()
+        if not preds_df.empty and preds_df["true_label"].nunique() == 2:
+            curve_col1, curve_col2 = st.columns(2)
+            color_palette = {
+                GAT_TO_XGB_KEY: "#f43f5e",
+                "XGBoost": "#38bdf8",
+                "GATv2": "#a855f7",
+                "GraphSAGE": "#10b981",
+            }
+            ordered_models = [m for m in metrics_sorted["model_name"].tolist() if m in preds_df["model_name"].unique()]
+
+            # 1. Precision-Recall Curve (Primary)
+            with curve_col1:
+                fig_pr, ax_pr = plt.subplots(figsize=(6.8, 5.0), dpi=140)
+                fig_pr.patch.set_facecolor("#0f172a")
+                ax_pr.set_facecolor("#0f172a")
+                for m_name in ordered_models:
+                    sub_p = preds_df[preds_df["model_name"] == m_name]
+                    prec, rec, _ = precision_recall_curve(sub_p["true_label"], sub_p["predicted_prob"])
+                    ap_val = average_precision_score(sub_p["true_label"], sub_p["predicted_prob"])
+                    lw = 2.8 if m_name == GAT_TO_XGB_KEY else 1.9
+                    ax_pr.plot(rec, prec, label=f"{m_name} ({ap_val:.4f})", color=color_palette.get(m_name, "#facc15"), linewidth=lw)
+                base_rate = preds_df[preds_df["model_name"] == ordered_models[0]]["true_label"].mean()
+                ax_pr.axhline(base_rate, color="#64748b", linestyle=":", linewidth=1.1, label=f"Random ({base_rate:.3f})")
+                ax_pr.set_xlabel("Recall (Launderers Caught)", color="#cbd5e1", fontweight="bold")
+                ax_pr.set_ylabel("Precision (Alert Purity)", color="#cbd5e1", fontweight="bold")
+                ax_pr.set_title("Precision-Recall Curves (Unseen Test Set)", color="#f8fafc", fontweight="bold")
+                ax_pr.tick_params(colors="#e2e8f0")
+                ax_pr.grid(color="#334155", alpha=0.45)
+                ax_pr.legend(loc="lower left", facecolor="#1e293b", edgecolor="#475569", labelcolor="#f8fafc", fontsize=8.5)
+                for s in ("top", "right"):
+                    ax_pr.spines[s].set_visible(False)
+                for s in ("bottom", "left"):
+                    ax_pr.spines[s].set_color("#475569")
+                plt.tight_layout()
+                st.pyplot(fig_pr)
+                plt.close(fig_pr)
+
+            # 2. ROC Curve
+            with curve_col2:
+                fig_roc, ax_roc = plt.subplots(figsize=(6.8, 5.0), dpi=140)
+                fig_roc.patch.set_facecolor("#0f172a")
+                ax_roc.set_facecolor("#0f172a")
+                for m_name in ordered_models:
+                    sub_p = preds_df[preds_df["model_name"] == m_name]
+                    fpr, tpr, _ = roc_curve(sub_p["true_label"], sub_p["predicted_prob"])
+                    roc_val = auc(fpr, tpr)
+                    lw = 2.8 if m_name == GAT_TO_XGB_KEY else 1.9
+                    ax_roc.plot(fpr, tpr, label=f"{m_name} ({roc_val:.4f})", color=color_palette.get(m_name, "#facc15"), linewidth=lw)
+                ax_roc.plot([0, 1], [0, 1], color="#64748b", linestyle=":", linewidth=1.1, label="Random (0.500)")
+                ax_roc.set_xlabel("False Positive Rate (FPR)", color="#cbd5e1", fontweight="bold")
+                ax_roc.set_ylabel("True Positive Rate (TPR / Recall)", color="#cbd5e1", fontweight="bold")
+                ax_roc.set_title("ROC Curves (Unseen Test Set)", color="#f8fafc", fontweight="bold")
+                ax_roc.tick_params(colors="#e2e8f0")
+                ax_roc.grid(color="#334155", alpha=0.45)
+                ax_roc.legend(loc="lower right", facecolor="#1e293b", edgecolor="#475569", labelcolor="#f8fafc", fontsize=8.5)
+                for s in ("top", "right"):
+                    ax_roc.spines[s].set_visible(False)
+                for s in ("bottom", "left"):
+                    ax_roc.spines[s].set_color("#475569")
+                plt.tight_layout()
+                st.pyplot(fig_roc)
+                plt.close(fig_roc)
+        else:
+            st.caption("Run `scripts/run_pipeline.py` to populate unseen test probabilities for PR & ROC curve plotting.")
     else:
-        st.warning("No model metrics found. Please run the training pipeline first.")
+        st.warning("No model metrics found. Please run `scripts/run_pipeline.py` first.")
 
 
 # ----------------------------------------------------
-# 7. EXPLAINABILITY & TYPOLOGIES
+# 7. EXPLAINABILITY & TYPOLOGIES (GLOBAL SHAP + DUAL-XAI LAB)
 # ----------------------------------------------------
 elif menu == "🧠 Explainability & Typologies":
-    st.title("🧠 Model Explainability & AML Typologies")
-    st.write("Human-understandable feature importance rankings, plain-English definitions, and documented laundering typology breakdown.")
-
-    selected_model = st.selectbox(
-        "Select Model for Feature Importances:",
-        ["Combined (XGBoost + GraphSAGE)", "XGBoost", "GraphSAGE"]
+    st.title("🧠 Phase 9 Explainable AI (TreeSHAP & GNNExplainer) & Typologies")
+    st.write(
+        "Inspect global feature drivers across our **4 final AML models** (including **`GATv2 -> XGBoost`** "
+        "attention-translated graph features!) AND test **TreeSHAP + GNNExplainer** side-by-side on any individual bank account."
     )
-    fi_df = db.get_top_features(selected_model, top_n=15)
-    
-    if not fi_df.empty:
-        # Enrich with human-understandable labels, categories, and descriptions
-        fi_df["Readable Name"] = fi_df["feature_name"].map(lambda x: FEATURE_METADATA.get(x, {}).get("label", format_feature_name(x)))
-        fi_df["Category"] = fi_df["feature_name"].map(lambda x: FEATURE_METADATA.get(x, {}).get("category", "General Metric"))
-        fi_df["Importance (%)"] = fi_df["importance"].map(lambda x: f"{x*100:.2f}%")
-        fi_df["Investigative Significance"] = fi_df["feature_name"].map(lambda x: FEATURE_METADATA.get(x, {}).get("description", "Predictive behavioral signal."))
 
-        # Highlight Top 3 Key Decision Drivers
-        st.subheader("🏆 Top Decision Drivers (Human-Understandable Signals)")
-        top3_cols = st.columns(3)
-        for i in range(min(3, len(fi_df))):
-            row_i = fi_df.iloc[i]
-            with top3_cols[i]:
-                st.metric(
-                    label=f"Rank #{row_i['rank']}: {row_i['Category']}",
-                    value=row_i['Readable Name'],
-                    delta=f"{row_i['importance']*100:.2f}% influence",
-                    delta_color="normal"
+    xai_tab1, xai_tab2 = st.tabs([
+        "🌐 Global Feature Importances & Typologies",
+        "🔬 Dual-XAI Account Inspector (TreeSHAP + GNNExplainer)"
+    ])
+
+    with xai_tab1:
+        selected_model = st.selectbox(
+            "Select Model for Global Feature Importances:",
+            [GAT_TO_XGB_KEY, "XGBoost", "GATv2", "GraphSAGE"]
+        )
+        fi_df = db.get_top_features(selected_model, top_n=15)
+
+        if not fi_df.empty:
+            fi_df["Readable Name"] = fi_df["feature_name"].map(lambda x: FEATURE_METADATA.get(x, {}).get("label", format_feature_name(x)))
+            fi_df["Category"] = fi_df["feature_name"].map(lambda x: FEATURE_METADATA.get(x, {}).get("category", "General Metric"))
+            fi_df["Importance (%)"] = fi_df["importance"].map(lambda x: f"{x*100:.2f}%")
+            fi_df["Investigative Significance"] = fi_df["feature_name"].map(lambda x: FEATURE_METADATA.get(x, {}).get("description", "Predictive behavioral signal."))
+
+            if selected_model in ("XGBoost", GAT_TO_XGB_KEY):
+                st.caption("✨ Backed by exact global **TreeSHAP** mean absolute feature attributions (including human-readable GATv2-translated graph features for `GATv2 -> XGBoost`).")
+
+            st.subheader("🏆 Top Decision Drivers (Human-Understandable Signals)")
+            top3_cols = st.columns(3)
+            for i in range(min(3, len(fi_df))):
+                row_i = fi_df.iloc[i]
+                with top3_cols[i]:
+                    st.metric(
+                        label=f"Rank #{row_i['rank']}: {row_i['Category']}",
+                        value=row_i['Readable Name'],
+                        delta=f"{row_i['importance']*100:.2f}% influence",
+                        delta_color="normal"
+                    )
+                    st.caption(f"**Variable:** `{row_i['feature_name']}`\n\n{row_i['Investigative Significance']}")
+
+            st.divider()
+            st.subheader(f"📊 Feature Importance Distribution: {selected_model}")
+            chart_df = fi_df[["Readable Name", "importance"]].set_index("Readable Name")
+            st.bar_chart(chart_df)
+
+            st.subheader("📋 Comprehensive Feature Breakdown & AML Significance")
+            display_cols = ["rank", "Readable Name", "Category", "Importance (%)", "feature_name", "Investigative Significance"]
+            renamed_cols = {
+                "rank": "Rank",
+                "Readable Name": "Understandable Feature Name",
+                "Category": "Analytical Category",
+                "Importance (%)": "Weight Contribution",
+                "feature_name": "Technical Key (Code)",
+                "Investigative Significance": "Why This Signal Matters in AML"
+            }
+            st.dataframe(fi_df[display_cols].rename(columns=renamed_cols), use_container_width=True, hide_index=True)
+
+            with st.expander("📖 Interactive Feature Glossary (What each signal measures)"):
+                glossary_feat = st.selectbox(
+                    "Select Feature to inspect investigative details:",
+                    fi_df["feature_name"].tolist(),
+                    format_func=lambda x: f"{FEATURE_METADATA.get(x, {}).get('label', x)} ({x})"
                 )
-                st.caption(f"**Variable:** `{row_i['feature_name']}`\n\n{row_i['Investigative Significance']}")
+                meta = FEATURE_METADATA.get(glossary_feat, {})
+                st.markdown(f"### **{meta.get('label', glossary_feat)}**")
+                st.markdown(f"- **Technical Name in Code:** `{glossary_feat}`")
+                st.markdown(f"- **Analytical Category:** **{meta.get('category', 'General')}**")
+                st.markdown(f"- **Investigative Meaning:** {meta.get('description', 'No description available.')}")
+        else:
+            st.info(f"No feature explanations found yet for `{selected_model}`. Run `scripts/run_pipeline.py` to populate them.")
 
         st.divider()
+        st.subheader("Documented Laundering Typologies in Dataset")
+        t1, t2 = st.columns(2)
+        with t1:
+            st.markdown("""
+            **1. Fan-Out (Structuring / Layering)**
+            - One master account rapidly disburses funds across numerous secondary accounts to avoid reporting limits.
+            - High `unique_receivers` and `total_tx_out` asymmetry.
 
-        # Bar Chart with Understandable Feature Names
-        st.subheader(f"📊 Feature Importance Distribution: {selected_model}")
-        chart_df = fi_df[["Readable Name", "importance"]].set_index("Readable Name")
-        st.bar_chart(chart_df)
-        st.caption("Ordered by relative contribution to the model's laundering prediction.")
+            **2. Cycle (Circular Routing)**
+            - Funds transfer in a closed loop (Account A -> B -> C -> D -> A) across banks to disguise illicit origin.
+            """)
+        with t2:
+            st.markdown("""
+            **3. Gather-Scatter (Pass-through Mule Hub)**
+            - Multiple source accounts funnel money into a central mule node, which scatters it outward.
 
-        # Comprehensive Table with Human Labels and Plain English Explanations
-        st.subheader("📋 Comprehensive Feature Breakdown & AML Significance")
-        display_cols = ["rank", "Readable Name", "Category", "Importance (%)", "feature_name", "Investigative Significance"]
-        renamed_cols = {
-            "rank": "Rank",
-            "Readable Name": "Understandable Feature Name",
-            "Category": "Analytical Category",
-            "Importance (%)": "Weight Contribution",
-            "feature_name": "Technical Key (Code)",
-            "Investigative Significance": "Why This Signal Matters in AML"
-        }
-        st.dataframe(fi_df[display_cols].rename(columns=renamed_cols), use_container_width=True)
+            **4. Stack (Chain Layering)**
+            - Sequential multi-hop transfers across accounts and payment rails (ACH -> Wire -> Cheque).
+            """)
 
-        # Feature Glossary Deep-Dive
-        with st.expander("📖 Interactive Feature Glossary (What each signal measures)"):
-            glossary_feat = st.selectbox(
-                "Select Feature to inspect investigative details:",
-                fi_df["feature_name"].tolist(),
-                format_func=lambda x: f"{FEATURE_METADATA.get(x, {}).get('label', x)} ({x})"
+    with xai_tab2:
+        st.subheader("🔬 Interactive Dual-XAI Laboratory: TreeSHAP + GNNExplainer")
+        st.markdown(
+            "Pick any preset demo account or type any Account ID from SQLite to run **both** Phase 9 explainers side-by-side:\n"
+            "- **TreeSHAP (XGBoost):** Explains **WHAT** the account did numerically (structuring, ACH bursts, pass-through ratios).\n"
+            "- **GNNExplainer (GATv2 / GraphSAGE):** Explains **WHO** the account collaborated with and **WHICH** directed transfer arrows drove the GNN alert."
+        )
+
+        x_p1, x_p2, x_p3, x_p4 = st.columns([2, 2, 1.4, 1.1])
+        with x_p1:
+            xai_preset = st.selectbox(
+                "Quick Test Accounts:",
+                [
+                    "1004286A8 | 🚨 Critical Launderer (High Outgoing & Smurfing)",
+                    "8000FFF70 | ⛔ High-Risk Mule (FAN-IN / ACH Velocity)",
+                    "800042CB0 | 🟢 Legitimate Account (Low Risk Control)",
+                    "Custom Account ID"
+                ]
             )
-            meta = FEATURE_METADATA.get(glossary_feat, {})
-            st.markdown(f"### **{meta.get('label', glossary_feat)}**")
-            st.markdown(f"- **Technical Name in Code:** `{glossary_feat}`")
-            st.markdown(f"- **Analytical Category:** **{meta.get('category', 'General')}**")
-            st.markdown(f"- **Investigative Meaning:** {meta.get('description', 'No description available.')}")
-            
-            if glossary_feat == "ach_tx_count":
-                st.info("💡 **Why is ACH Count important in AML?** Automated Clearing House (ACH) transfers are processed in electronic batches. Money launderers frequently exploit ACH channels because single transfers blend in with legitimate payroll or merchant debits, using mule gathering accounts to collect dispersed structuring deposits.")
-            elif "degree" in glossary_feat or "centrality" in glossary_feat:
-                st.info("💡 **Why is Graph Topology important?** Criminal organizations rely on networks (mule rings, cycles, fan-outs). Graph metrics identify accounts that act as central bottlenecks or high-volume distributors regardless of transaction dollar amounts.")
-            elif "flow" in glossary_feat or "ratio" in glossary_feat:
-                st.info("💡 **Why are Flow Ratios important?** Legitimate businesses maintain working capital reserves. In contrast, laundering 'mule' accounts typically pass money through with near-zero retained balance, resulting in in-to-out ratios hovering close to 1.0.")
+        with x_p2:
+            if xai_preset == "Custom Account ID":
+                xai_acc_id = st.text_input("Enter Account ID:", value="1004286A8").strip()
+            else:
+                xai_acc_id = xai_preset.split(" | ")[0].strip()
+                st.text_input("Selected Account ID:", value=xai_acc_id, disabled=True)
+        with x_p3:
+            shap_opts_lab = [m for m in (GAT_TO_XGB_KEY, "XGBoost") if m in models] or ["XGBoost"]
+            lab_shap_name = st.selectbox("TreeSHAP Model:", shap_opts_lab)
+        with x_p4:
+            gnn_opts_lab = [m for m in ("GATv2", "GraphSAGE") if m in models] or ["GATv2"]
+            lab_gnn_name = st.selectbox("GNN Model:", gnn_opts_lab)
 
-    st.subheader("Documented Typologies in Synthetic AML Dataset")
-    t1, t2 = st.columns(2)
-    with t1:
-        st.markdown("""
-        **1. Fan-Out (Structuring / Layering)**
-        - One master account rapidly disburses funds across numerous secondary accounts to avoid triggering single-transaction threshold reporting.
-        - High `unique_receivers` and `total_tx_out` asymmetry.
-        
-        **2. Cycle (Circular Routing)**
-        - Funds transfer in a closed loop (Account A -> B -> C -> D -> A) across different banks and currencies to obscure fund origins.
-        """)
-    with t2:
-        st.markdown("""
-        **3. Gather-Scatter (Pass-through Mule Hub)**
-        - Multiple source accounts funnel money into a central aggregation node, which subsequently scatters the consolidated capital to destinations.
-        
-        **4. Stack (Chain Layering)**
-        - Sequential hops between accounts across jurisdictions and payment formats (ACH -> Wire -> Cheque).
-        """)
+        if st.button("🧪 Run Dual-XAI Analysis (TreeSHAP + GNNExplainer)", type="primary", use_container_width=True):
+            acc_rec = db.get_account_by_id(xai_acc_id)
+            if not acc_rec:
+                st.error(f"Account `{xai_acc_id}` was not found in SQLite.")
+            else:
+                acc_df_1 = pd.DataFrame([{col: float(acc_rec.get(col, 0.0) or 0.0) for col in FEATURE_COLUMNS}])
+                with st.spinner(f"Running TreeSHAP ({lab_shap_name}) and GNNExplainer ({lab_gnn_name}) on 2-hop subgraph..."):
+                    gnn_m = models.get(lab_gnn_name)
+                    if lab_shap_name == GAT_TO_XGB_KEY and GAT_TO_XGB_KEY in models:
+                        sub_lab = extract_local_ego_subgraph(db, xai_acc_id, FEATURE_COLUMNS, num_hops=2, max_nodes=45)
+                        st_m = models[GAT_TO_XGB_KEY]
+                        lab_shap = st_m.explain_target_shap(sub_lab["X_sub"], sub_lab["edge_index"], target_idx=sub_lab["target_idx"], top_k=8)
+                        lab_xgb_p = float(st_m.predict_proba(sub_lab["X_sub"], sub_lab["edge_index"])[sub_lab["target_idx"]])
+                    else:
+                        xgb_m = models.get("XGBoost")
+                        lab_shap = explain_account_shap(xgb_m, acc_df_1, top_k=8) if xgb_m else None
+                        lab_xgb_p = float(xgb_m.predict_proba(acc_df_1)[0]) if xgb_m else 0.0
+                    lab_gnn = explain_account_gnn(gnn_m, db, xai_acc_id, FEATURE_COLUMNS, epochs=80, max_nodes=45) if gnn_m else None
+
+                st.session_state["lab_xai_result"] = {
+                    "account": acc_rec,
+                    "xgb_prob": lab_xgb_p,
+                    "shap": lab_shap,
+                    "shap_name": lab_shap_name,
+                    "gnn": lab_gnn,
+                    "gnn_name": lab_gnn_name,
+                }
+
+        if "lab_xai_result" in st.session_state:
+            lxr = st.session_state["lab_xai_result"]
+            acc_rec = lxr["account"]
+            st.info(
+                f"**Account:** `{acc_rec['account_id']}` | **Bank:** {acc_rec.get('bank_name')} | "
+                f"**Ground Truth:** {'🚨 SUSPICIOUS' if acc_rec.get('is_suspicious') == 1 else '🟢 LEGITIMATE'} | "
+                f"**Typology:** `{acc_rec.get('pattern_type', 'NONE')}`"
+            )
+
+            lc1, lc2 = st.columns([1, 1])
+            with lc1:
+                st.markdown(f"#### 📊 TreeSHAP Explanation ({lxr.get('shap_name', 'XGBoost')})")
+                if lxr["shap"] is not None:
+                    fig_ls = plot_shap_waterfall_bar(lxr["shap"], acc_rec["account_id"], lxr["xgb_prob"])
+                    st.pyplot(fig_ls)
+                    plt.close(fig_ls)
+                    for r_txt in lxr["shap"]["plain_reasons"]:
+                        st.markdown(f"- {r_txt}")
+                else:
+                    st.warning("XGBoost model is not loaded.")
+
+            with lc2:
+                st.markdown(f"#### 🕸️ GNNExplainer Subgraph ({lxr['gnn_name']})")
+                if lxr["gnn"] is not None:
+                    st.success(lxr["gnn"]["summary"])
+                    fig_lg = plot_gnn_explanation(lxr["gnn"])
+                    st.pyplot(fig_lg)
+                    plt.close(fig_lg)
+                    if not lxr["gnn"]["edges_df"].empty:
+                        st.markdown("**Highest-Importance Flagged Edges:**")
+                        st.dataframe(lxr["gnn"]["edges_df"].head(10), use_container_width=True, hide_index=True)
+                else:
+                    st.warning(f"{lxr['gnn_name']} model is not loaded.")
+
+            st.caption("⚖️ **Explainability Governance:** All SHAP values and GNNExplainer subgraphs serve strictly as investigator decision support and do not constitute legal proof of wrongdoing.")

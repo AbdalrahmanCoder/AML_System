@@ -114,6 +114,8 @@ class AMLDatabase:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_tx_laundering ON transactions(is_laundering)")
 
             # 3. Banking Transfers Audit Ledger Table
+            # Stores every live transfer attempt alongside scores from our 4 final models
+            # (XGBoost, GraphSAGE, GATv2, and Flagship Hybrid GATv2 -> XGBoost).
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS banking_transfers (
                 transfer_id TEXT PRIMARY KEY,
@@ -125,10 +127,10 @@ class AMLDatabase:
                 payment_format TEXT DEFAULT 'ACH',
                 status TEXT,
                 laundering_probability REAL DEFAULT 0.0,
-                rf_prob REAL DEFAULT 0.0,
                 xgb_prob REAL DEFAULT 0.0,
                 sage_prob REAL DEFAULT 0.0,
-                combined_prob REAL DEFAULT 0.0,
+                gat_prob REAL DEFAULT 0.0,
+                gat_to_xgb_prob REAL DEFAULT 0.0,
                 risk_decision TEXT,
                 reason TEXT
             )
@@ -137,12 +139,15 @@ class AMLDatabase:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_btransfer_to ON banking_transfers(to_account)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_btransfer_status ON banking_transfers(status)")
 
+            # Automatically add new columns on older databases without losing existing audit records
             cursor.execute("PRAGMA table_info(banking_transfers)")
             bt_cols = [c[1] for c in cursor.fetchall()]
-            if bt_cols and "combined_prob" not in bt_cols:
-                cursor.execute("ALTER TABLE banking_transfers ADD COLUMN combined_prob REAL DEFAULT 0.0")
+            if bt_cols:
+                for new_col in ("gat_prob", "gat_to_xgb_prob"):
+                    if new_col not in bt_cols:
+                        cursor.execute(f"ALTER TABLE banking_transfers ADD COLUMN {new_col} REAL DEFAULT 0.0")
 
-            # 4. Model Metrics Table (stores threshold-independent ROC-AUC & PR-AUC benchmarks)
+            # 4. Model Metrics Table (stores ROC-AUC, PR-AUC, and F1-Score benchmarks; no trained_at)
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS model_metrics (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,9 +155,13 @@ class AMLDatabase:
                 dataset_name TEXT,
                 roc_auc REAL,
                 pr_auc REAL,
-                trained_at TEXT
+                f1_score REAL DEFAULT 0.0
             )
             """)
+            cursor.execute("PRAGMA table_info(model_metrics)")
+            mm_cols = [c[1] for c in cursor.fetchall()]
+            if mm_cols and "f1_score" not in mm_cols:
+                cursor.execute("ALTER TABLE model_metrics ADD COLUMN f1_score REAL DEFAULT 0.0")
 
             # 5. Model Predictions Table
             cursor.execute("""
@@ -192,12 +201,12 @@ class AMLDatabase:
             doc_rows = [
                 ("accounts", "Table", "Stores all 206,239 bank accounts, their 30 ML features, laundering pattern, risk_score, dollar balance, and is_blocked status."),
                 ("transactions", "Table", "Stores 55,177 sampled interbank transactions (all 5,177 laundering transfers + 50,000 legitimate transfers)."),
-                ("banking_transfers", "Table", "Audit log of live transfers executed in Core Banking & Transfers, including model risk scores and forensic block reasons."),
-                ("model_metrics", "Table", "Stores ROC-AUC and PR-AUC benchmark scores for XGBoost, GraphSAGE, and Combined (XGBoost + GraphSAGE)."),
-                ("feature_explanations", "Table", "Stores ranked feature importance weights (1 to 30) for each trained model."),
-                ("model_predictions", "Table", "Stores test-set predicted laundering probabilities and labels for model auditing."),
+                ("banking_transfers", "Table", "Audit log of live transfers executed in Core Banking & Transfers, including XGBoost, GraphSAGE, GATv2, and GATv2 -> XGBoost risk scores and block reasons."),
+                ("model_metrics", "Table", "Stores ROC-AUC, PR-AUC, and F1-Score benchmarks for our 4 final models: XGBoost, GraphSAGE, GATv2, and GATv2 -> XGBoost."),
+                ("feature_explanations", "Table", "Stores global TreeSHAP / GNN ranked feature importance weights for each trained model."),
+                ("model_predictions", "Table", "Stores unseen test-set predicted laundering probabilities for all 4 models so Streamlit can draw exact Precision-Recall and ROC curves."),
                 ("accounts.is_suspicious", "Column", "Ground-truth label: 1 = Account participated in confirmed money laundering, 0 = Legitimate account."),
-                ("accounts.risk_score", "Column", "Calibrated laundering probability (0.0 to 1.0) from the Combined (XGBoost + GraphSAGE) model. Cutoff = 0.50 (50%)."),
+                ("accounts.risk_score", "Column", "Calibrated laundering probability (0.0 to 1.0) from our flagship GATv2 -> XGBoost hybrid model. Auto-freeze cutoff = 0.50 (50%)."),
                 ("accounts.is_blocked", "Column", "Core Banking status: 1 = Blocked by AML Gatekeeper (persists until manually unblocked or Reset Demo is clicked), 0 = Active."),
                 ("accounts.smurfing_tx_count", "Column", "Count of transfers between $2,500 and $9,999.99 structured right under the $10,000 BSA CTR reporting limit.")
             ]
@@ -219,7 +228,7 @@ class AMLDatabase:
             df_tx.to_sql("transactions", conn, if_exists=if_exists, index=False)
 
     def save_model_metrics(self, metrics_list: List[Dict[str, Any]]):
-        """Persist evaluated ROC-AUC and PR-AUC model benchmarks into `model_metrics`."""
+        """Persist evaluated ROC-AUC, PR-AUC, and F1-Score model benchmarks into `model_metrics`."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("DROP TABLE IF EXISTS model_metrics")
@@ -230,20 +239,20 @@ class AMLDatabase:
                 dataset_name TEXT,
                 roc_auc REAL,
                 pr_auc REAL,
-                trained_at TEXT
+                f1_score REAL DEFAULT 0.0
             )
             """)
             for m in metrics_list:
                 cursor.execute("""
                 INSERT INTO model_metrics
-                (model_name, dataset_name, roc_auc, pr_auc, trained_at)
+                (model_name, dataset_name, roc_auc, pr_auc, f1_score)
                 VALUES (?, ?, ?, ?, ?)
                 """, (
                     m.get("model_name"),
                     m.get("dataset_name", "HI-Small"),
                     m.get("roc_auc"),
                     m.get("pr_auc"),
-                    m.get("trained_at")
+                    m.get("f1_score", 0.0),
                 ))
             conn.commit()
 
@@ -292,9 +301,26 @@ class AMLDatabase:
             }
 
     def get_model_metrics(self) -> pd.DataFrame:
-        """Retrieve ROC-AUC and PR-AUC evaluation records for all trained models."""
+        """Retrieve ROC-AUC, PR-AUC, and F1-Score evaluation records for all trained models."""
         with self.get_connection() as conn:
-            return pd.read_sql("SELECT model_name, dataset_name, roc_auc, pr_auc, trained_at FROM model_metrics ORDER BY id DESC", conn)
+            return pd.read_sql("SELECT model_name, dataset_name, roc_auc, pr_auc, f1_score FROM model_metrics ORDER BY pr_auc DESC", conn)
+
+    def get_model_predictions(self, model_name: Optional[str] = None) -> pd.DataFrame:
+        """
+        Load unseen test-set probabilities from `model_predictions`.
+        Why: Lets the Streamlit Model Benchmarks page draw exact Precision-Recall and ROC curves.
+        """
+        with self.get_connection() as conn:
+            if model_name:
+                return pd.read_sql(
+                    "SELECT model_name, account_id, true_label, predicted_label, predicted_prob FROM model_predictions WHERE model_name = ?",
+                    conn,
+                    params=(model_name,),
+                )
+            return pd.read_sql(
+                "SELECT model_name, account_id, true_label, predicted_label, predicted_prob FROM model_predictions",
+                conn,
+            )
 
     def get_top_features(self, model_name: str, top_n: int = 10) -> pd.DataFrame:
         """Retrieve top-N ranked feature importances for the specified model."""
@@ -342,7 +368,8 @@ class AMLDatabase:
             INSERT INTO banking_transfers (
                 transfer_id, timestamp, from_account, to_account, amount,
                 payment_currency, payment_format, status,
-                laundering_probability, rf_prob, xgb_prob, sage_prob, combined_prob, risk_decision, reason
+                laundering_probability, gat_to_xgb_prob, xgb_prob, sage_prob, gat_prob,
+                risk_decision, reason
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 transfer_data.get("transfer_id"),
@@ -354,10 +381,10 @@ class AMLDatabase:
                 transfer_data.get("payment_format", "ACH"),
                 transfer_data.get("status"),
                 transfer_data.get("laundering_probability", 0.0),
-                transfer_data.get("rf_prob", 0.0),
+                transfer_data.get("gat_to_xgb_prob", 0.0),
                 transfer_data.get("xgb_prob", 0.0),
                 transfer_data.get("sage_prob", 0.0),
-                transfer_data.get("combined_prob", 0.0),
+                transfer_data.get("gat_prob", 0.0),
                 transfer_data.get("risk_decision", ""),
                 transfer_data.get("reason", "")
             ))
@@ -368,7 +395,8 @@ class AMLDatabase:
         with self.get_connection() as conn:
             return pd.read_sql("""
             SELECT transfer_id, timestamp, from_account, to_account, amount, payment_currency,
-                   payment_format, status, laundering_probability, combined_prob, xgb_prob, sage_prob, risk_decision, reason
+                   payment_format, status, laundering_probability,
+                   gat_to_xgb_prob, xgb_prob, sage_prob, gat_prob, risk_decision, reason
             FROM banking_transfers
             ORDER BY rowid DESC LIMIT ?
             """, conn, params=(limit,))

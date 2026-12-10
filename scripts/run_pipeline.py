@@ -1,11 +1,13 @@
 """
-End-to-End AML Pipeline Execution Script.
+End-to-End AML Pipeline Execution Script (Phases 1–9).
 Orchestrates the 5-stage workflow:
   1. SQLite database initialization
   2. Raw dataset and laundering typology pattern loading
   3. Account-level financial, BSA structuring, and multi-hop graph feature engineering
   4. Account & transaction persistence into SQLite
-  5. Model training, PR-AUC calibration, and ROC-AUC / PR-AUC evaluation (XGBoost, GraphSAGE, Combined)
+  5. Phase 7–9 training, imbalance handling, global TreeSHAP extraction, and
+     ROC-AUC, PR-AUC, & F1-Score evaluation across our 4 final models:
+       XGBoost, GraphSAGE, GATv2, and Flagship Hybrid GATv2 -> XGBoost
 """
 import argparse
 import time
@@ -109,8 +111,8 @@ def run_pipeline(sample_size: int = DEFAULT_SAMPLE_SIZE):
     db.insert_transactions(db_tx_sample, if_exists="replace")
     print(f"Stored {len(db_tx_sample):,} transactions ({len(laund_tx):,} laundering) with resolved bank names in SQLite.")
 
-    # Step 5: Train XGBoost, GraphSAGE, and Combined Ensemble and evaluate ROC-AUC & PR-AUC
-    print("\n[Step 5/5] Training ML Models & Computing ROC-AUC / PR-AUC Metrics...")
+    # Step 5: Train our 4 final AML models and evaluate ROC-AUC, PR-AUC, & F1-Score
+    print("\n[Step 5/5] Training 4 Final AML Models (XGBoost, GraphSAGE, GATv2, GATv2 -> XGBoost) & Computing Metrics...")
     results = train_and_evaluate_all(df_features, df_acc_profile, df_tx, db)
 
     elapsed = time.time() - start_time
@@ -119,10 +121,10 @@ def run_pipeline(sample_size: int = DEFAULT_SAMPLE_SIZE):
     print(f" Total Elapsed Time: {elapsed:.2f} seconds ({elapsed / 60:.2f} minutes)")
     print("=" * 70)
 
-    # Display final ROC-AUC and PR-AUC summary table
+    # Display final ROC-AUC, PR-AUC, and F1-Score summary table
     metrics_df = db.get_model_metrics()
     print("\nEVALUATION BENCHMARK METRICS (SQLite model_metrics):")
-    print(metrics_df[["model_name", "roc_auc", "pr_auc"]].to_string(index=False))
+    print(metrics_df[["model_name", "roc_auc", "pr_auc", "f1_score"]].to_string(index=False))
 
     return results
 

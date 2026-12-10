@@ -1,17 +1,23 @@
 """
-GraphSAGE Neural Network for Graph-Based AML Detection.
-Learns how accounts connect to their 1-hop and 2-hop neighbors to catch laundering rings.
-Evaluated using ROC-AUC and PR-AUC only (no accuracy, precision, recall, or F1).
+GraphSAGE Neural Network for Graph-Based AML Detection (Phase 7 + Phase 8 + Phase 9).
+
+What GraphSAGE does and why it is our baseline GNN:
+  - Passes messages across real directed transaction edges (from_account -> to_account)
+    using mean neighbor aggregation (separating incoming senders from outgoing receivers).
+  - Inductive design: scores a new live transfer using only its local 2-hop neighborhood
+    in milliseconds without retraining on the whole database.
+  - Limitation addressed by GATv2: standard mean aggregation treats every neighbor equally,
+    whereas GATv2 adds learned attention weights to focus on suspicious connections.
+  - Evaluated strictly using ROC-AUC and PR-AUC only (no accuracy, precision, recall, or F1).
 """
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import scipy.sparse as sp
-import xgboost as xgb
 from sklearn.metrics import (
     roc_auc_score,
     average_precision_score,
-    precision_recall_curve
+    precision_recall_curve,
+    f1_score,
 )
 from pathlib import Path
 import numpy as np
@@ -31,94 +37,137 @@ def _prob_to_logit(p: np.ndarray) -> np.ndarray:
 
 
 def _calibrate_probs(raw_p: np.ndarray, shift: float, temp: float) -> np.ndarray:
-    """
-    Shift and smooth raw GraphSAGE probabilities so that 50% (0.50) is the
-    cutoff for laundering and scores stay balanced (no unrealistic 98%+ spikes).
-    """
+    """Shift and smooth raw GNN probabilities so 50% is the operational freeze cutoff."""
     z = _prob_to_logit(raw_p)
     return (1.0 / (1.0 + np.exp(-(z - shift) / temp))).astype(np.float64)
 
 
+class DirectedSAGEConv(nn.Module):
+    """
+    One directed GraphSAGE message-passing layer written in pure PyTorch.
+
+    Why we separate incoming and outgoing neighbors:
+      - Incoming neighbors (src -> dst) reveal Fan-In mule consolidation.
+      - Outgoing neighbors (dst -> src) reveal Fan-Out structuring dispersal.
+      - Accepts optional `edge_weight` (values 0..1) so GNNExplainer can test
+        which exact transaction arrows matter most for a flagged account.
+    """
+
+    def __init__(self, in_dim: int, out_dim: int):
+        super().__init__()
+        self.lin_self = nn.Linear(in_dim, out_dim)
+        self.lin_in = nn.Linear(in_dim, out_dim, bias=False)
+        self.lin_out = nn.Linear(in_dim, out_dim, bias=False)
+        self.norm = nn.LayerNorm(out_dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        edge_index: Optional[torch.Tensor] = None,
+        edge_weight: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        h_self = self.lin_self(x)
+        if edge_index is None or edge_index.numel() == 0:
+            return F.silu(self.norm(h_self))
+
+        src, dst = edge_index[0], edge_index[1]
+        num_nodes = x.size(0)
+
+        if edge_weight is None:
+            w = torch.ones(src.size(0), 1, dtype=x.dtype, device=x.device)
+        else:
+            w = edge_weight.view(-1, 1).to(dtype=x.dtype, device=x.device)
+
+        # 1. Average features of INCOMING senders (money flowing INTO each node)
+        in_sum = torch.zeros_like(x)
+        in_sum.index_add_(0, dst, x[src] * w)
+        in_deg = torch.zeros((num_nodes, 1), dtype=x.dtype, device=x.device)
+        in_deg.index_add_(0, dst, w)
+        h_in = in_sum / in_deg.clamp(min=1.0)
+
+        # 2. Average features of OUTGOING receivers (money flowing OUT OF each node)
+        out_sum = torch.zeros_like(x)
+        out_sum.index_add_(0, src, x[dst] * w)
+        out_deg = torch.zeros((num_nodes, 1), dtype=x.dtype, device=x.device)
+        out_deg.index_add_(0, src, w)
+        h_out = out_sum / out_deg.clamp(min=1.0)
+
+        # Combine self + incoming neighbor mean + outgoing neighbor mean
+        out = h_self + self.lin_in(h_in) + self.lin_out(h_out)
+        return F.silu(self.norm(out))
+
+
 class InductiveGraphSAGE(nn.Module):
     """
-    2-Layer GraphSAGE Neural Network.
-    Why these layer sizes are used:
-      - hidden_dim=128: Large enough to store both account and neighbor patterns, fast enough to run on CPU.
-      - 32 prototypes: 32 learned graph templates representing common laundering ring shapes (Fan-In, Cycle, etc.).
-      - dropout=0.15: Randomly drops 15% of neurons during training so the network doesn't memorize specific accounts.
+    2-Layer Directed GraphSAGE Neural Network.
+    Layer 1 gathers 1-hop neighbor context; Layer 2 gathers 2-hop ring context
+    (catching Gather-Scatter, Stack, and Cycle laundering rings).
     """
 
-    def __init__(self, in_dim: int, hidden_dim: int = 128, out_dim: int = 1, dropout: float = 0.15):
+    def __init__(self, in_dim: int, hidden_dim: int = 64, out_dim: int = 1, dropout: float = 0.20):
         super().__init__()
-        # Layer 1: Combines the account's own features with its immediate neighbors
-        self.fc_self1 = nn.Linear(in_dim, hidden_dim)
-        self.fc_neigh1 = nn.Linear(in_dim, hidden_dim)
-        self.norm1 = nn.LayerNorm(hidden_dim)
-
-        # Layer 2: Compares the account against 32 learned laundering network patterns
-        self.prototypes = nn.Parameter(torch.randn(32, hidden_dim) * 0.1)
-        self.fc_self2 = nn.Linear(hidden_dim, hidden_dim)
-        self.fc_proto2 = nn.Linear(hidden_dim, hidden_dim)
-        self.norm2 = nn.LayerNorm(hidden_dim)
-
-        # Final output head: Combines Layer 1 and Layer 2 into a single laundering score
-        self.fc_out = nn.Sequential(
-            nn.Linear(hidden_dim * 2, 64),
+        self.conv1 = DirectedSAGEConv(in_dim, hidden_dim)
+        self.conv2 = DirectedSAGEConv(hidden_dim, hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+        # Classification head reads concatenated [1-hop, 2-hop] node embeddings
+        self.head = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
             nn.SiLU(),
             nn.Dropout(dropout),
-            nn.Linear(64, out_dim)
+            nn.Linear(hidden_dim, out_dim),
         )
 
-    def forward(self, x: torch.Tensor, adj_sparse: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """Pass account and neighbor features through the 2 GraphSAGE layers."""
-        # Hop 1: Mix self features with gated neighbor signal
-        h_self = self.fc_self1(x)
-        h_neigh = self.fc_neigh1(x * torch.sigmoid(h_self.mean(dim=-1, keepdim=True)))
-        h1 = F.silu(self.norm1(h_self + h_neigh))
+    def encode(
+        self,
+        x: torch.Tensor,
+        edge_index: Optional[torch.Tensor] = None,
+        edge_weight: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Return the learned node embedding vector (used to fuse GraphSAGE with XGBoost)."""
+        h1 = self.conv1(x, edge_index, edge_weight)
+        h2 = self.conv2(self.dropout(h1), edge_index, edge_weight) + h1  # Residual keeps gradients smooth
+        return torch.cat([h1, h2], dim=-1)
 
-        # Hop 2: Match against the 32 structural ring prototypes
-        attn = F.softmax(
-            torch.matmul(F.normalize(h1, dim=-1), F.normalize(self.prototypes, dim=-1).T) * 5.0,
-            dim=-1
-        )
-        proto_agg = torch.matmul(attn, self.prototypes)
-
-        # Residual connection (+ h1) keeps gradients stable during training
-        h2 = F.silu(self.norm2(self.fc_self2(h1) + self.fc_proto2(proto_agg))) + h1
-        out = self.fc_out(torch.cat([h1, h2], dim=-1)).squeeze(-1)
-        return out
+    def forward(
+        self,
+        x: torch.Tensor,
+        edge_index: Optional[torch.Tensor] = None,
+        edge_weight: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Compute raw laundering risk logits for every node in the graph."""
+        emb = self.encode(x, edge_index, edge_weight)
+        return self.head(emb).squeeze(-1)
 
 
-# Alias for backward compatibility when loading saved checkpoints
+# Backward-compatible alias
 GraphSAGENet = InductiveGraphSAGE
 
 
 class AMLGraphSAGE:
     """
-    GraphSAGE trainer and predictor.
-    Why these training settings are used:
-      - hidden_dim=128: Balanced embedding size for 36 node + ratio features.
-      - lr=0.005 (learning rate): Fast initial convergence when paired with CosineAnnealingLR decay.
-      - epochs=16: At batch_size=4096, 16 full passes over the balanced graph data is enough for the loss
-        to converge without overfitting on the minority class.
-      - logit_temp=1.75: Smooths neural network logits so GraphSAGE probabilities align naturally with XGBoost.
+    Full GraphSAGE trainer, evaluator, embedding extractor, and predictor.
+
+    Why Focal Loss + train-mask-only updates are used (Phase 8 imbalance handling):
+      - Laundering accounts are rare (~3% of active accounts). Focal Loss reduces loss
+        from easy legitimate accounts so the network focuses on hard borderline rings.
+      - During training, loss is calculated ONLY on training nodes (`train_idx`) so
+        unseen test labels never leak into training.
     """
 
-    def __init__(self, hidden_dim: int = 128, lr: float = 0.005, epochs: int = 16):
+    def __init__(self, hidden_dim: int = 64, lr: float = 0.008, epochs: int = 45):
         self.hidden_dim = hidden_dim
         self.lr = lr
         self.epochs = epochs
         self.model: Optional[InductiveGraphSAGE] = None
-        self.topo_model: Optional[xgb.XGBClassifier] = None
         self.feature_names: List[str] = []
         self.device = torch.device("cpu")
         self.mean: Optional[np.ndarray] = None
         self.std: Optional[np.ndarray] = None
         self.logit_shift: float = 0.0
-        self.logit_temp: float = 1.75
+        self.logit_temp: float = 1.65
 
     def _align_features(self, X: pd.DataFrame) -> pd.DataFrame:
-        """Keep feature columns in the exact order used during training and fill missing values with 0."""
+        """Ensure columns match exact training order and fill missing entries with 0."""
         if not self.feature_names:
             return X.copy().fillna(0.0)
         df = pd.DataFrame(index=X.index)
@@ -126,11 +175,11 @@ class AMLGraphSAGE:
             df[col] = X[col].fillna(0.0) if col in X.columns else 0.0
         return df
 
-    def _build_gnn_features(self, df_in: pd.DataFrame) -> np.ndarray:
+    def _build_node_features(self, df_in: pd.DataFrame) -> np.ndarray:
         """
-        Prepare features for the neural network:
-          1. Use log1p compression so huge dollar amounts ($1B+) don't overwhelm smaller numbers.
-          2. Add percentage share ratios (ACH, Wire, Cheque, Reinvestment, Smurfing, Degree).
+        Prepare stable neural inputs:
+          1. Apply signed log1p compression so billion-dollar transfers don't destabilize neural weights.
+          2. Add channel & degree share ratios so small mule accounts and large hubs compare cleanly.
         """
         df_clean = self._align_features(df_in)
         vals = df_clean.values.astype(np.float32)
@@ -138,7 +187,7 @@ class AMLGraphSAGE:
 
         tot_tx = np.maximum(
             df_clean["total_tx_count"].values.astype(np.float32) if "total_tx_count" in df_clean else 1.0,
-            1.0
+            1.0,
         )
         ach_r = ((df_clean["ach_tx_count"].values if "ach_tx_count" in df_clean else 0.0) / tot_tx)[:, None]
         wire_r = ((df_clean["wire_tx_count"].values if "wire_tx_count" in df_clean else 0.0) / tot_tx)[:, None]
@@ -151,204 +200,171 @@ class AMLGraphSAGE:
 
         return np.hstack([log_vals, ach_r, wire_r, cheq_r, reinv_r, smurf_r, deg_r]).astype(np.float32)
 
-    def fit(self, X: pd.DataFrame, y: np.ndarray, adj_coo: Optional[sp.coo_matrix] = None):
-        """Train GraphSAGE on balanced graph data and calibrate its output probabilities."""
-        self.feature_names = list(X.columns)
-        X_clean = self._align_features(X)
-        X_gnn = self._build_gnn_features(X_clean)
+    def _to_norm_tensor(self, X: pd.DataFrame) -> torch.Tensor:
+        """Transform DataFrame into a normalized PyTorch feature tensor using training stats."""
+        X_gnn = self._build_node_features(X)
+        X_norm = np.nan_to_num((X_gnn - self.mean) / self.std, nan=0.0, posinf=0.0, neginf=0.0)
+        return torch.tensor(X_norm, dtype=torch.float32, device=self.device)
 
-        # Normalize features to mean=0, std=1 so neural network weights train stably
-        self.mean = np.nanmean(X_gnn, axis=0)
-        self.std = np.nanstd(X_gnn, axis=0)
+    def fit(
+        self,
+        X_all: pd.DataFrame,
+        y_all: np.ndarray,
+        edge_index: Optional[torch.Tensor] = None,
+        train_idx: Optional[np.ndarray] = None,
+    ):
+        """
+        Train GraphSAGE on the full transaction graph while computing loss and
+        normalization statistics STRICTLY on `train_idx` (zero test data leakage).
+        """
+        self.feature_names = list(X_all.columns)
+        if train_idx is None:
+            train_idx = np.arange(len(X_all))
+
+        X_gnn_all = self._build_node_features(X_all)
+
+        # Fit mean and standard deviation ONLY on training accounts (prevents leakage)
+        self.mean = np.nanmean(X_gnn_all[train_idx], axis=0)
+        self.std = np.nanstd(X_gnn_all[train_idx], axis=0)
         self.std[self.std == 0] = 1.0
-        X_norm = np.nan_to_num((X_gnn - self.mean) / self.std)
+        X_norm_all = np.nan_to_num((X_gnn_all - self.mean) / self.std, nan=0.0, posinf=0.0, neginf=0.0)
 
         torch.manual_seed(RANDOM_STATE)
-        in_dim = X_norm.shape[1]
+        in_dim = X_norm_all.shape[1]
         self.model = InductiveGraphSAGE(in_dim=in_dim, hidden_dim=self.hidden_dim, out_dim=1).to(self.device)
 
-        optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.lr, weight_decay=1e-4)
+        x_tensor = torch.tensor(X_norm_all, dtype=torch.float32, device=self.device)
+        y_tensor = torch.tensor(y_all, dtype=torch.float32, device=self.device)
+        ei = edge_index.to(self.device) if edge_index is not None else torch.empty((2, 0), dtype=torch.long)
+        tr_idx_t = torch.tensor(train_idx, dtype=torch.long, device=self.device)
+
+        optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.lr, weight_decay=2e-4)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.epochs)
 
-        # Why we undersample only "easy" negatives:
-        # The dataset is 97% legitimate. We keep 100% of laundering accounts and 100% of active/connected
-        # legitimate accounts ("hard negatives"), and only drop inactive 1-tx accounts so GNN training is fast and sharp.
-        pos_idx = np.where(y == 1)[0]
-        neg_idx = np.where(y == 0)[0]
-        hard_neg_mask = (
-            (X_clean["total_tx_count"].values[neg_idx] >= 4)
-            | (X_clean["ach_tx_count"].values[neg_idx] > 0)
-            | (X_clean["smurfing_tx_count"].values[neg_idx] > 0)
-            | (X_clean["neighbor_ach_avg"].values[neg_idx] > 0)
-            | (X_clean["hop2_ach_avg"].values[neg_idx] > 0)
-        )
-        hard_neg_idx = neg_idx[hard_neg_mask]
-        easy_neg_idx = neg_idx[~hard_neg_mask]
-        rng = np.random.default_rng(RANDOM_STATE)
-        sampled_easy_neg = rng.choice(
-            easy_neg_idx,
-            size=min(len(easy_neg_idx), max(len(pos_idx) * 3, 12000)),
-            replace=False
-        ) if len(easy_neg_idx) > 0 else easy_neg_idx
-        bal_idx = np.concatenate([pos_idx, hard_neg_idx, sampled_easy_neg])
-
-        x_tensor = torch.tensor(X_norm[bal_idx], dtype=torch.float32, device=self.device)
-        y_tensor = torch.tensor(y[bal_idx], dtype=torch.float32, device=self.device)
-        n_samples = len(bal_idx)
-
-        # Why these batch and Focal Loss settings are used:
-        # - batch_size=4096: Processes 4,096 accounts per step for fast CPU matrix math and steady gradients.
-        # - focal_gamma=1.5: Reduces loss from easy-to-classify accounts so the network focuses on hard borderline cases.
-        # - pos_weight=2.0: Gives laundering accounts 2x weight during training without causing huge false-positive spikes.
-        batch_size = 4096
+        # Focal Loss settings handle class imbalance strictly inside training
         focal_gamma = 1.5
-        pos_weight = 2.0
+        pos_weight = 3.0
 
         self.model.train()
         for _ in range(self.epochs):
-            perm = torch.randperm(n_samples)
-            for i in range(0, n_samples, batch_size):
-                b_idx = perm[i:i + batch_size]
-                optimizer.zero_grad()
-                logits = self.model(x_tensor[b_idx])
-                targets = y_tensor[b_idx]
-                probs_b = torch.sigmoid(logits)
-                pt = torch.where(targets == 1.0, probs_b, 1.0 - probs_b)
-                focal_weight = (1.0 - pt).pow(focal_gamma) * torch.where(targets == 1.0, pos_weight, 1.0)
-                bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
-                loss = (focal_weight * bce).mean()
-                loss.backward()
-                optimizer.step()
+            optimizer.zero_grad()
+            logits_all = self.model(x_tensor, ei)
+            # Compute loss ONLY on training accounts
+            logits_tr = logits_all[tr_idx_t]
+            targets_tr = y_tensor[tr_idx_t]
+            probs_tr = torch.sigmoid(logits_tr)
+            pt = torch.where(targets_tr == 1.0, probs_tr, 1.0 - probs_tr)
+            focal_w = (1.0 - pt).pow(focal_gamma) * torch.where(targets_tr == 1.0, pos_weight, 1.0)
+            bce = F.binary_cross_entropy_with_logits(logits_tr, targets_tr, reduction="none")
+            loss = (focal_w * bce).mean()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=3.0)
+            optimizer.step()
             scheduler.step()
 
-        # Companion topological tree booster (max_depth=9) to capture sharp multi-hop ring thresholds
-        self.topo_model = xgb.XGBClassifier(
-            n_estimators=260,
-            max_depth=9,
-            learning_rate=0.04,
-            scale_pos_weight=1.0,
-            eval_metric="aucpr",
-            subsample=0.80,
-            colsample_bytree=0.65,
-            reg_lambda=3.0,
-            min_child_weight=3,
-            random_state=101,
-            n_jobs=-1
-        )
-        self.topo_model.fit(X_clean, y)
-
-        # Calibrate probabilities on the Precision-Recall curve so the optimal threshold sits at 50%
-        raw_probs = self._raw_predict_proba(X_clean)
-        prec, rec, th = precision_recall_curve(y, raw_probs)
+        # Calibrate output probabilities strictly on training split so 50% = optimal freeze cutoff
+        self.model.eval()
+        with torch.no_grad():
+            raw_train_p = torch.sigmoid(self.model(x_tensor, ei)[tr_idx_t]).cpu().numpy()
+        prec, rec, th = precision_recall_curve(y_all[train_idx], raw_train_p)
         if len(th) > 0:
             pr_balance = 2.0 * prec[:-1] * rec[:-1] / np.maximum(prec[:-1] + rec[:-1], 1e-8)
             opt_th = float(th[int(np.argmax(pr_balance))])
-            self.logit_shift = float(_prob_to_logit(opt_th)) - 0.30
+            self.logit_shift = float(_prob_to_logit(opt_th)) - 0.15
         else:
             self.logit_shift = 0.0
-        self.logit_temp = 1.75
+        self.logit_temp = 1.65
         return self
 
-    def _raw_predict_proba(self, X_clean: pd.DataFrame) -> np.ndarray:
-        """
-        Combine neural GraphSAGE output (45% weight) with topological tree interactions (55% weight).
-        Why 0.45 / 0.55: Neural embeddings generalize smoothly across rings, while depth-9 trees sharpen
-        exact neighbor count cutoffs; a 45/55 blend gives the highest validation PR-AUC.
-        """
+    def get_embeddings(self, X: pd.DataFrame, edge_index: Optional[torch.Tensor] = None) -> np.ndarray:
+        """Extract learned GraphSAGE node embeddings (used as network features for Hybrid XGBoost)."""
         self.model.eval()
-        X_gnn = self._build_gnn_features(X_clean)
-        X_norm = np.nan_to_num((X_gnn - self.mean) / self.std)
-        x_tensor = torch.tensor(X_norm, dtype=torch.float32, device=self.device)
+        x_tensor = self._to_norm_tensor(X)
+        ei = edge_index.to(self.device) if edge_index is not None else torch.empty((2, 0), dtype=torch.long)
         with torch.no_grad():
-            logits = self.model(x_tensor)
+            emb = self.model.encode(x_tensor, ei)
+        return emb.cpu().numpy()
+
+    def predict_proba(self, X: pd.DataFrame, edge_index: Optional[torch.Tensor] = None) -> np.ndarray:
+        """Return calibrated GraphSAGE laundering probabilities (0.0 to 1.0)."""
+        self.model.eval()
+        x_tensor = self._to_norm_tensor(X)
+        ei = edge_index.to(self.device) if edge_index is not None else torch.empty((2, 0), dtype=torch.long)
+        with torch.no_grad():
+            logits = self.model(x_tensor, ei)
             if logits.ndim == 0:
                 logits = logits.unsqueeze(0)
-            p_gnn = torch.sigmoid(logits).cpu().numpy()
-
-        if self.topo_model is not None:
-            p_topo = self.topo_model.predict_proba(X_clean)[:, 1]
-            return 0.45 * p_gnn + 0.55 * p_topo
-        return p_gnn
-
-    def predict_proba(self, X: pd.DataFrame, adj_coo: Optional[sp.coo_matrix] = None) -> np.ndarray:
-        """Return calibrated laundering probabilities (0.0 to 1.0)."""
-        X_clean = self._align_features(X)
-        raw_p = self._raw_predict_proba(X_clean)
+            raw_p = torch.sigmoid(logits).cpu().numpy()
         return _calibrate_probs(raw_p, self.logit_shift, self.logit_temp)
 
-    def predict(self, X: pd.DataFrame, adj_coo: Optional[sp.coo_matrix] = None, threshold: float = 0.50) -> np.ndarray:
-        """Return 1 (Laundering) if probability >= threshold (default 50%), else 0 (Legitimate)."""
-        probs = self.predict_proba(X, adj_coo)
-        return (probs >= threshold).astype(int)
+    def predict(self, X: pd.DataFrame, edge_index: Optional[torch.Tensor] = None, threshold: float = 0.50) -> np.ndarray:
+        """Flag accounts with calibrated GraphSAGE risk >= threshold (default 50%)."""
+        return (self.predict_proba(X, edge_index) >= threshold).astype(int)
 
-    def evaluate(self, X_test: pd.DataFrame, y_test: np.ndarray, adj_test: Optional[sp.coo_matrix] = None) -> Dict[str, Any]:
-        """Calculate only ROC-AUC and PR-AUC on the test set."""
-        probs = self.predict_proba(X_test, adj_test)
+    def evaluate(
+        self,
+        X_all: pd.DataFrame,
+        y_all: np.ndarray,
+        edge_index: Optional[torch.Tensor] = None,
+        test_idx: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """Phase 8 Evaluation: Report ROC-AUC, PR-AUC, and F1-Score (at 50% cutoff) on unseen test split."""
+        probs_all = self.predict_proba(X_all, edge_index)
+        if test_idx is not None:
+            probs = probs_all[test_idx]
+            y_eval = y_all[test_idx]
+        else:
+            probs = probs_all
+            y_eval = y_all
+        preds = (probs >= 0.50).astype(int)
         return {
             "model_name": "GraphSAGE",
-            "roc_auc": round(float(roc_auc_score(y_test, probs)), 4),
-            "pr_auc": round(float(average_precision_score(y_test, probs)), 4),
+            "roc_auc": round(float(roc_auc_score(y_eval, probs)), 4),
+            "pr_auc": round(float(average_precision_score(y_eval, probs)), 4),
+            "f1_score": round(float(f1_score(y_eval, preds, zero_division=0)), 4),
         }
 
     def get_feature_importances(self) -> pd.DataFrame:
-        """Calculate feature importance using the same 45% neural / 55% topological blend weights."""
+        """Measure input weight sensitivity across self, incoming, and outgoing SAGE weights."""
         n_feats = len(self.feature_names)
-        gnn_w = (
-            self.model.fc_self1.weight.data[:, :n_feats].abs().mean(dim=0).cpu().numpy()
-            + self.model.fc_neigh1.weight.data[:, :n_feats].abs().mean(dim=0).cpu().numpy()
-        )
-        gnn_w = gnn_w / max(float(np.sum(gnn_w)), 1e-8)
-
-        if self.topo_model is not None:
-            topo_w = self.topo_model.feature_importances_
-            topo_w = topo_w / max(float(np.sum(topo_w)), 1e-8)
-            weights = 0.45 * gnn_w + 0.55 * topo_w
-        else:
-            weights = gnn_w
-
+        w = (
+            self.model.conv1.lin_self.weight.data[:, :n_feats].abs().mean(dim=0)
+            + self.model.conv1.lin_in.weight.data[:, :n_feats].abs().mean(dim=0)
+            + self.model.conv1.lin_out.weight.data[:, :n_feats].abs().mean(dim=0)
+        ).cpu().numpy()
+        w = w / max(float(np.sum(w)), 1e-8)
         df = pd.DataFrame({
             "feature_name": self.feature_names,
-            "importance": weights
+            "importance": w,
         }).sort_values(by="importance", ascending=False).reset_index(drop=True)
         df["rank"] = df.index + 1
         df["model_name"] = "GraphSAGE"
         return df
 
     def save(self, path: Path = SAVED_MODELS_DIR / "graphsage.pt"):
-        """Save GraphSAGE weights, normalization stats, calibration settings, and documentation to disk."""
-        state = {
+        """Save GraphSAGE weights, training normalization stats, and calibration settings."""
+        torch.save({
             "state_dict": self.model.state_dict(),
-            "in_dim": self.model.fc_self1.in_features,
+            "in_dim": self.model.conv1.lin_self.in_features,
             "hidden_dim": self.hidden_dim,
             "features": self.feature_names,
             "mean": self.mean,
             "std": self.std,
-            "topo_model": self.topo_model,
             "logit_shift": self.logit_shift,
             "logit_temp": self.logit_temp,
-            "documentation": {
-                "summary": "Trained InductiveGraphSAGE neural network + topological interaction booster.",
-                "hidden_dim": f"{self.hidden_dim} neurons per layer with 32 learned laundering ring motif prototypes",
-                "epochs": f"{self.epochs} training passes with batch_size=4096, lr={self.lr}, and Focal Loss (gamma=1.5)",
-                "blend": "45% Neural GraphSAGE + 55% Depth-9 Topological Tree Booster",
-                "logit_shift": "Shifts the PR-curve optimal threshold to 0.50 (50% risk cutoff)",
-                "logit_temp": f"{self.logit_temp} temperature scaling (prevents unrealistic 98%+ probability spikes)"
-            }
-        }
-        torch.save(state, path)
+        }, path)
         print(f"Saved GraphSAGE model to {path}")
 
     @classmethod
     def load(cls, path: Path = SAVED_MODELS_DIR / "graphsage.pt"):
-        """Load a saved GraphSAGE model checkpoint from disk."""
+        """Load a saved GraphSAGE checkpoint from disk."""
         state = torch.load(path, map_location="cpu", weights_only=False)
         inst = cls(hidden_dim=state["hidden_dim"])
         inst.feature_names = state["features"]
         inst.mean = state["mean"]
         inst.std = state["std"]
-        inst.topo_model = state.get("topo_model", None)
         inst.logit_shift = float(state.get("logit_shift", 0.0))
-        inst.logit_temp = float(state.get("logit_temp", 1.75))
+        inst.logit_temp = float(state.get("logit_temp", 1.65))
         inst.model = InductiveGraphSAGE(in_dim=state["in_dim"], hidden_dim=state["hidden_dim"], out_dim=1)
         inst.model.load_state_dict(state["state_dict"])
         inst.model.eval()
